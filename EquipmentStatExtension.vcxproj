@@ -1,0 +1,122 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>16.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{fbb88a2f-b493-4b11-93e7-e42ad459961f}</ProjectGuid>
+    <RootNamespace>EquipmentStatExtension</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v100</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v100</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="Shared">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <PropertyGroup Label="ESEDependencies">
+    <KenshiLibRoot Condition="'$(KenshiLibRoot)' == ''">$(KENSHILIB)</KenshiLibRoot>
+    <BoostRoot Condition="'$(BoostRoot)' == ''">$(BOOST_ROOT)</BoostRoot>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <LinkIncremental>true</LinkIncremental>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <LinkIncremental>false</LinkIncremental>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <SDLCheck>true</SDLCheck>
+      <AdditionalIncludeDirectories>$(KenshiLibRoot)\Include;$(BoostRoot);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;BOOST_ALL_NO_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>$(KenshiLibRoot)\Libraries\KenshiLib.lib;$(KenshiLibRoot)\Libraries\ogre\OgreMain_x64.lib;$(KenshiLibRoot)\Libraries\mygui\MyGUIEngine_x64.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <ClCompile>
+      <WarningLevel>Level3</WarningLevel>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+      <IntrinsicFunctions>true</IntrinsicFunctions>
+      <SDLCheck>true</SDLCheck>
+      <AdditionalIncludeDirectories>$(KenshiLibRoot)\Include;$(BoostRoot);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>NDEBUG;_CONSOLE;BOOST_ALL_NO_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ConformanceMode>true</ConformanceMode>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
+      <OptimizeReferences>true</OptimizeReferences>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+      <AdditionalDependencies>$(KenshiLibRoot)\Libraries\KenshiLib.lib;$(KenshiLibRoot)\Libraries\ogre\OgreMain_x64.lib;$(KenshiLibRoot)\Libraries\mygui\MyGUIEngine_x64.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="EquipmentStatExtension.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+  <Target Name="ConfigureESEDependencies" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Error Condition="'$(KenshiLibRoot)' == ''"
+           Text="Set KENSHILIB or /p:KenshiLibRoot to the KenshiLib 0.5.0 SDK root." />
+    <Error Condition="'$(BoostRoot)' == ''"
+           Text="Set BOOST_ROOT or /p:BoostRoot to the directory containing the Boost 1.60.0 boost subdirectory." />
+    <Error Condition="!Exists('$(KenshiLibRoot)\Include\kenshi\CharStats.h')"
+           Text="KenshiLib headers not found in $(KenshiLibRoot)\Include." />
+    <Error Condition="!Exists('$(BoostRoot)\boost\version.hpp')"
+           Text="Boost headers not found in $(BoostRoot)\boost." />
+    <ItemGroup>
+      <_ESERequiredLibrary Include="$(KenshiLibRoot)\Libraries\KenshiLib.lib;$(KenshiLibRoot)\Libraries\ogre\OgreMain_x64.lib;$(KenshiLibRoot)\Libraries\mygui\MyGUIEngine_x64.lib" />
+      <_ESEOgreConfig Include="$(KenshiLibRoot)\Include\ogre\OgreConfig.h"
+                     Condition="Exists('$(KenshiLibRoot)\Include\ogre\OgreConfig.h')" />
+      <_ESEOgreConfig Include="$(KenshiLibRoot)\**\OgreConfig.h"
+                     Condition="'@(_ESEOgreConfig)' == ''" />
+    </ItemGroup>
+    <Error Condition="!Exists('%(_ESERequiredLibrary.Identity)')"
+           Text="Required library not found: %(_ESERequiredLibrary.Identity)" />
+    <Error Condition="'@(_ESEOgreConfig)' == ''"
+           Text="OgreConfig.h was not found under $(KenshiLibRoot)." />
+    <ItemGroup>
+      <ClCompile>
+        <AdditionalIncludeDirectories>@(_ESEOgreConfig->'%(RootDir)%(Directory)');%(ClCompile.AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      </ClCompile>
+    </ItemGroup>
+  </Target>
+</Project>
+
+
