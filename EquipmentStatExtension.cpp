@@ -15,6 +15,7 @@
 #include <intrin.h>
 #include <string.h>
 #include <stdio.h>
+#include <wchar.h>
 #include <float.h>
 #include <string>
 #include <map>
@@ -45,6 +46,9 @@
 #include <kenshi/util/lektor.h>
 #include <kenshi/gui/DataPanelLine.h>
 #include <kenshi/gui/ToolTip.h>
+#include <kenshi/ModInfo.h>
+#include <kenshi/GameWorld.h>
+#include <kenshi/Globals.h>
 #include <new>
 #include <kenshi/LocaleInfo.h>
 
@@ -1223,11 +1227,104 @@ namespace
         return false;
     }
 
-    std::string FormatEquipmentModifier(float multiplier, float addition)
+    bool darkUiFromConfig = false;
+    volatile LONG equipmentTooltipPaletteLogged = 0;
+
+    bool IsDarkUiModLine(const char* line)
+    {
+        if (strncmp(line, "\xEF\xBB\xBF", 3) == 0)
+            line += 3;
+
+        line += strspn(line, " \t");
+        size_t length = strlen(line);
+        while (length && strchr(" \t\r\n", line[length - 1]))
+            --length;
+
+        const char* basename = line;
+        for (size_t i = 0; i < length; ++i)
+        {
+            if (line[i] == '/' || line[i] == '\\')
+                basename = line + i + 1;
+        }
+        length -= basename - line;
+
+        const char* const names[] = { "Dark UI.mod", "Dark UI", "DarkUI.mod", "DarkUI" };
+        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+        {
+            if (length == strlen(names[i]) && _strnicmp(basename, names[i], length) == 0)
+                return true;
+        }
+        return false;
+    }
+
+    bool ReadDarkUiFromConfig()
+    {
+        wchar_t path[MAX_PATH];
+        const DWORD length = GetModuleFileNameW(NULL, path, MAX_PATH);
+        if (!length || length >= MAX_PATH)
+            return false;
+
+        wchar_t* const fileName = wcsrchr(path, L'\\');
+        if (!fileName || wcscpy_s(fileName + 1, MAX_PATH - (fileName + 1 - path),
+                                  L"data\\mods.cfg") != 0)
+            return false;
+
+        FILE* mods = NULL;
+        if (_wfopen_s(&mods, path, L"rb") != 0 || !mods)
+            return false;
+
+        char line[512];
+        bool found = false;
+        while (fgets(line, sizeof(line), mods))
+        {
+            if (IsDarkUiModLine(line))
+            {
+                found = true;
+                break;
+            }
+        }
+
+        fclose(mods);
+        return found;
+    }
+
+    bool IsDarkUiActive()
+    {
+        if (ou)
+        {
+            const lektor<ModInfo*>& mods = ou->activeMods;
+            if (mods.valid() && mods.size() && mods.size() <= mods.capacity())
+            {
+                for (uint32_t i = 0; i < mods.size(); ++i)
+                {
+                    const ModInfo* const mod = mods[i];
+                    if (!mod)
+                        continue;
+                    if (IsDarkUiModLine(mod->name.c_str()) || IsDarkUiModLine(mod->file.c_str()))
+                        return true;
+
+                    if (mod->isWorkshop)
+                    {
+                        std::string path = "/" + mod->path + "/";
+                        std::replace(path.begin(), path.end(), '\\', '/');
+                        if (path.find("/1200632417/") != std::string::npos)
+                            return true;
+                    }
+                }
+                return false;
+            }
+        }
+        return darkUiFromConfig;
+    }
+
+    std::string FormatEquipmentModifier(float multiplier, float addition, bool lightBackground)
     {
         char value[128];
-        const char* multColour = multiplier > 1.0f ? "#a8b774" : "#d95353";
-        const char* addColour = addition > 0.0f ? "#a8b774" : "#d95353";
+        // 装備ツールチップでは、バニラの明るい背景に濃い色を使う。
+        const char* buffColour = lightBackground ? "#12340D" : "#a8b774";
+        const char* debuffColour = lightBackground ? "#580D18" : "#d95353";
+        const char* multColour = multiplier > 1.0f ? buffColour : debuffColour;
+        const char* addColour = addition > 0.0f ? buffColour : debuffColour;
 
         if (addition == 0.0f)
             sprintf_s(value, sizeof(value), "%s%.2fx", multColour, multiplier);
@@ -1243,6 +1340,7 @@ namespace
     bool InsertTooltipMultiplier(
         TooltipLines& lines,
         size_t& position,
+        bool lightBackground,
         const std::string& label,
         float multiplier,
         float addition = 0.0f
@@ -1255,10 +1353,10 @@ namespace
         if (HasTooltipRow(lines, label))
             return false;
 
-        const std::string value = FormatEquipmentModifier(multiplier, addition);
+        const std::string value = FormatEquipmentModifier(multiplier, addition, lightBackground);
 
         StringPair row(
-            "#767676-" + label,
+            "-" + label,
             std::string(value)
         );
 
@@ -1425,13 +1523,19 @@ namespace
             }
 
             startPosition = position;
+            // 起動時の設定ファイルより、ゲームで実際に有効なMOD一覧を優先する。
+            const bool lightBackground = !IsDarkUiActive();
+            if (InterlockedCompareExchange(&equipmentTooltipPaletteLogged, 1, 0) == 0)
+            {
+                WriteLog(lightBackground
+                    ? "[ESE] Equipment tooltip palette: light background."
+                    : "[ESE] Equipment tooltip palette: Dark UI.");
+            }
 
             if (addHeader)
             {
                 StringPair header(
-                    std::string("#767676") +
-                    (japaneseLanguage ?
-                        skillsJapanese : "[Skills]"),
+                    japaneseLanguage ? skillsJapanese : "[Skills]",
                     ""
                 );
 
@@ -1450,6 +1554,7 @@ namespace
                 InsertTooltipMultiplier(
                     lines,
                     position,
+                    lightBackground,
                     strengthLabel,
                     strength, strengthAdd))
             {
@@ -1460,6 +1565,7 @@ namespace
                 InsertTooltipMultiplier(
                     lines,
                     position,
+                    lightBackground,
                     stealthLabel,
                     stealth, flatBonus[STAT_STEALTH]))
             {
@@ -1467,49 +1573,49 @@ namespace
             }
 
             if (showAssassination &&
-                InsertTooltipMultiplier(lines, position, assassinationLabel, assassination, flatBonus[STAT_ASSASSINATION]))
+                InsertTooltipMultiplier(lines, position, lightBackground, assassinationLabel, assassination, flatBonus[STAT_ASSASSINATION]))
             {
                 ++insertedCount;
             }
 
             if (showDexterity &&
-                InsertTooltipMultiplier(lines, position, dexterityLabel, dexterity, dexterityAdd))
+                InsertTooltipMultiplier(lines, position, lightBackground, dexterityLabel, dexterity, dexterityAdd))
             {
                 ++insertedCount;
             }
 
             if (showDodge &&
-                InsertTooltipMultiplier(lines, position, dodgeLabel, dodge, flatBonus[STAT_DODGE]))
+                InsertTooltipMultiplier(lines, position, lightBackground, dodgeLabel, dodge, flatBonus[STAT_DODGE]))
             {
                 ++insertedCount;
             }
 
             if (showMeleeAttack &&
-                InsertTooltipMultiplier(lines, position, meleeAttackLabel, meleeAttack, flatBonus[STAT_MELEE_ATTACK]))
+                InsertTooltipMultiplier(lines, position, lightBackground, meleeAttackLabel, meleeAttack, flatBonus[STAT_MELEE_ATTACK]))
             {
                 ++insertedCount;
             }
 
             if (showMeleeDefence &&
-                InsertTooltipMultiplier(lines, position, meleeDefenceLabel, meleeDefence, flatBonus[STAT_MELEE_DEFENCE]))
+                InsertTooltipMultiplier(lines, position, lightBackground, meleeDefenceLabel, meleeDefence, flatBonus[STAT_MELEE_DEFENCE]))
             {
                 ++insertedCount;
             }
 
             if (showLockpicking &&
-                InsertTooltipMultiplier(lines, position, lockpickingLabel, lockpicking, flatBonus[STAT_LOCKPICKING]))
+                InsertTooltipMultiplier(lines, position, lightBackground, lockpickingLabel, lockpicking, flatBonus[STAT_LOCKPICKING]))
             {
                 ++insertedCount;
             }
 
             if (showScience &&
-                InsertTooltipMultiplier(lines, position, scienceLabel, science, flatBonus[STAT_SCIENCE]))
+                InsertTooltipMultiplier(lines, position, lightBackground, scienceLabel, science, flatBonus[STAT_SCIENCE]))
             {
                 ++insertedCount;
             }
 
             if (showLabouring &&
-                InsertTooltipMultiplier(lines, position, labouringLabel, labouring, flatBonus[STAT_LABOURING]))
+                InsertTooltipMultiplier(lines, position, lightBackground, labouringLabel, labouring, flatBonus[STAT_LABOURING]))
             {
                 ++insertedCount;
             }
@@ -1523,7 +1629,7 @@ namespace
                 const std::string label = japaneseLanguage ?
                     configuredStats[i].japaneseLabel : configuredStats[i].englishLabel;
                 if (!HasTooltipRow(lines, label) &&
-                    InsertTooltipMultiplier(lines, position, label, configuredValues[i], addition))
+                    InsertTooltipMultiplier(lines, position, lightBackground, label, configuredValues[i], addition))
                 {
                     ++insertedCount;
                 }
@@ -2066,7 +2172,7 @@ namespace
                     equipmentModifierJP :
                     equipmentModifierEN;
 
-            const std::string value = FormatEquipmentModifier(multiplier, addition);
+            const std::string value = FormatEquipmentModifier(multiplier, addition, false);
 
             for (uint32_t i = 0;
                  i < source.size();
@@ -7544,7 +7650,8 @@ namespace
 __declspec(dllexport) void startPlugin()
 {
     InstallFencingDiagnostics();
-    WriteLog("[ESE] EquipmentStatExtension v0.0.100-AthleticsWindow");
+    WriteLog("[ESE] EquipmentStatExtension v0.0.103-DarkUiPalette");
+    darkUiFromConfig = ReadDarkUiFromConfig();
     InstallComaThresholdDiagnostics();
     InstallKOTimerDiagnostics();
     InstallThieveryRollLog();
