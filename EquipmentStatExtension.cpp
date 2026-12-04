@@ -20,6 +20,7 @@
 #include <string>
 #include <map>
 #include <set>
+#include <vector>
 
 #include <Debug.h>
 #include <core/Functions.h>
@@ -46,6 +47,7 @@
 #include <kenshi/util/lektor.h>
 #include <kenshi/gui/DataPanelLine.h>
 #include <kenshi/gui/ToolTip.h>
+#include <kenshi/gui/CharacterStatsWindow.h>
 #include <kenshi/ModInfo.h>
 #include <kenshi/GameWorld.h>
 #include <kenshi/Globals.h>
@@ -1025,75 +1027,423 @@ namespace
                code.compare(0, 3, "ja-") == 0;
     }
 
-    bool IsJapaneseLanguage()
+    enum TooltipLanguage
     {
-        LocaleManager* manager =
-            LocaleManager::getInstance();
+        TOOLTIP_ENGLISH,
+        TOOLTIP_JAPANESE,
+        TOOLTIP_SIMPLIFIED_CHINESE,
+        TOOLTIP_GERMAN,
+        TOOLTIP_FRENCH,
+        TOOLTIP_RUSSIAN,
+        TOOLTIP_PORTUGUESE,
+        TOOLTIP_SPANISH,
+        TOOLTIP_KOREAN
+    };
 
-        if (!manager)
-            return false;
+    bool IsSimplifiedChineseLocaleCode(const std::string& value)
+    {
+        std::string code = value;
+        for (size_t i = 0; i < code.size(); ++i)
+        {
+            if (code[i] >= 'A' && code[i] <= 'Z')
+                code[i] = static_cast<char>(code[i] - 'A' + 'a');
+            else if (code[i] == '_')
+                code[i] = '-';
+        }
+        const size_t suffix = code.find_first_of(".@");
+        if (suffix != std::string::npos)
+            code.erase(suffix);
+        return code == "zh" || code == "cn" || code == "zh-cn" ||
+               code == "zh-hans" || code.compare(0, 8, "zh-hans-") == 0 ||
+               code == "schinese" || code == "chinese" ||
+               code == "chinese-simplified" || code == "simplified-chinese";
+    }
 
-        const LocaleInfo* locale =
-            manager->getCurrentLocale();
+    struct TooltipLocale
+    {
+        TooltipLanguage language;
+        const char* code;
+        const char* steamCode;
+        const wchar_t* folder;
+        const char* modifierLabel;
+    };
 
+    const TooltipLocale additionalTooltipLocales[] = {
+        {TOOLTIP_GERMAN, "de", "german", L"de_DE", "Ausr\xC3\xBCstungsmodifikator (ESE):"},
+        {TOOLTIP_FRENCH, "fr", "french", L"fr_FR", "Modificateur d\xE2\x80\x99\xC3\xA9quipement (ESE) :"},
+        {TOOLTIP_RUSSIAN, "ru", "russian", L"ru_RU", "\xD0\x9C\xD0\xBE\xD0\xB4\xD0\xB8\xD1\x84\xD0\xB8\xD0\xBA\xD0\xB0\xD1\x82\xD0\xBE\xD1\x80 \xD1\x8D\xD0\xBA\xD0\xB8\xD0\xBF\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xBA\xD0\xB8 (ESE):"},
+        {TOOLTIP_PORTUGUESE, "pt", "brazilian", L"pt_BR", "Modificador de equipamento (ESE):"},
+        {TOOLTIP_SPANISH, "es", "spanish", L"es_ES", "Modificador de equipo (ESE):"},
+        {TOOLTIP_KOREAN, "ko", "koreana", L"ko_KR", "\xEC\x9E\xA5\xEB\xB9\x84 \xEB\xB3\xB4\xEC\xA0\x95 (ESE):"},
+    };
+
+    const size_t additionalTooltipLocaleCount =
+        sizeof(additionalTooltipLocales) / sizeof(additionalTooltipLocales[0]);
+
+    const TooltipLocale* GetAdditionalTooltipLocale(TooltipLanguage language)
+    {
+        for (size_t i = 0; i < additionalTooltipLocaleCount; ++i)
+        {
+            if (additionalTooltipLocales[i].language == language)
+                return &additionalTooltipLocales[i];
+        }
+        return NULL;
+    }
+
+    bool MatchesTooltipLocale(const std::string& value, const TooltipLocale& locale)
+    {
+        const size_t end = value.find_first_of("_-.@");
+        const std::string prefix = value.substr(0, end);
+        return _stricmp(prefix.c_str(), locale.code) == 0 ||
+               _stricmp(value.c_str(), locale.steamCode) == 0 ||
+               (locale.language == TOOLTIP_PORTUGUESE && _stricmp(value.c_str(), "portuguese") == 0) ||
+               (locale.language == TOOLTIP_KOREAN && _stricmp(value.c_str(), "korean") == 0);
+    }
+
+    TooltipLanguage GetTooltipLanguage()
+    {
+        LocaleManager* manager = LocaleManager::getInstance();
+        const LocaleInfo* locale = manager ? manager->getCurrentLocale() : NULL;
         if (!locale)
-            return false;
+            return TOOLTIP_ENGLISH;
 
-        const bool japanese =
-            IsJapaneseLocaleCode(locale->id) ||
-            IsJapaneseLocaleCode(locale->steamCode);
+        const bool chinese = IsSimplifiedChineseLocaleCode(locale->id) ||
+                             IsSimplifiedChineseLocaleCode(locale->steamCode);
+        const bool japanese = IsJapaneseLocaleCode(locale->id) ||
+                              IsJapaneseLocaleCode(locale->steamCode);
 
-        if (InterlockedCompareExchange(
-            &localeLogCount, 1, 0) == 0)
+        TooltipLanguage language = chinese ? TOOLTIP_SIMPLIFIED_CHINESE :
+            (japanese ? TOOLTIP_JAPANESE : TOOLTIP_ENGLISH);
+        if (language == TOOLTIP_ENGLISH)
+        {
+            for (size_t i = 0; i < additionalTooltipLocaleCount; ++i)
+            {
+                const TooltipLocale& candidate = additionalTooltipLocales[i];
+                if (MatchesTooltipLocale(locale->id, candidate) ||
+                    MatchesTooltipLocale(locale->steamCode, candidate))
+                {
+                    language = candidate.language;
+                    break;
+                }
+            }
+        }
+
+        if (InterlockedCompareExchange(&localeLogCount, 1, 0) == 0)
         {
             char message[512];
-
-            _snprintf_s(
-                message,
-                sizeof(message),
-                _TRUNCATE,
-                "[ESE] LOCALE id=\"%s\" steamCode=\"%s\" japanese=%d",
-                locale->id.c_str(),
-                locale->steamCode.c_str(),
-                japanese ? 1 : 0
-            );
-
+            _snprintf_s(message, sizeof(message), _TRUNCATE,
+                "[ESE] LOCALE id=\"%s\" steamCode=\"%s\" japanese=%d simplifiedChinese=%d language=%d",
+                locale->id.c_str(), locale->steamCode.c_str(),
+                japanese ? 1 : 0, chinese ? 1 : 0, static_cast<int>(language));
             WriteLog(message);
         }
 
-        return japanese;
+        return language;
     }
 
-    const char* GetStrengthTooltipLabel(
-        bool japanese
-    )
+    bool HasHanCharacters(const std::string& text)
     {
-        return japanese ?
-            strengthJapanese : "Strength (ESE)";
+        wchar_t decoded[128];
+        if (text.empty() || text.size() > sizeof(decoded))
+            return false;
+
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+            text.c_str(), static_cast<int>(text.size()), decoded, 128);
+        for (int i = 0; i < count; ++i)
+        {
+            if (decoded[i] >= 0x3400 && decoded[i] <= 0x9fff)
+                return true;
+        }
+        return false;
     }
 
-    const char* GetStealthTooltipLabel(
-        bool japanese
-    )
+    const char* SimplifiedChineseStatName(StatsEnumerated stat)
     {
-        return japanese ?
-            stealthJapanese : "Stealth (ESE)";
+        switch (stat)
+        {
+        case STAT_STRENGTH: return "\xE5\x8A\x9B\xE9\x87\x8F";
+        case STAT_STEALTH: return "\xE6\xBD\x9C\xE8\xA1\x8C";
+        case STAT_ASSASSINATION: return "\xE6\x9A\x97\xE6\x9D\x80";
+        case STAT_DEXTERITY: return "\xE7\x81\xB5\xE5\xB7\xA7\xE6\x80\xA7";
+        case STAT_DODGE: return "\xE8\xBA\xB2\xE9\x97\xAA";
+        case STAT_MELEE_ATTACK: return "\xE8\xBF\x91\xE6\x88\x98\xE6\x94\xBB\xE5\x87\xBB";
+        case STAT_MELEE_DEFENCE: return "\xE8\xBF\x91\xE6\x88\x98\xE9\x98\xB2\xE5\xBE\xA1";
+        case STAT_LOCKPICKING: return "\xE6\x92\xAC\xE9\x94\x81";
+        case STAT_SCIENCE: return "\xE7\xA7\x91\xE5\xAD\xA6";
+        case STAT_LABOURING: return "\xE5\x8A\xB3\xE5\x8A\xA8";
+        case STAT_FARMING: return "\xE8\x80\x95\xE4\xBD\x9C";
+        case STAT_COOKING: return "\xE7\x83\xB9\xE9\xA5\xAA";
+        case STAT_ENGINEERING: return "\xE5\xB7\xA5\xE7\xA8\x8B\xE5\xB8\x88";
+        case STAT_SMITHING_WEAPON: return "\xE6\xAD\xA6\xE5\x99\xA8\xE5\xB7\xA5\xE5\x8C\xA0";
+        case STAT_SMITHING_ARMOUR: return "\xE7\x9B\x94\xE7\x94\xB2\xE5\xB7\xA5\xE5\x8C\xA0";
+        case STAT_SMITHING_BOW: return "\xE5\x8D\x81\xE5\xAD\x97\xE5\xBC\xA9\xE5\xB7\xA5\xE5\x8C\xA0";
+        case STAT_PERCEPTION: return "\xE7\x9F\xA5\xE8\xA7\x89";
+        case STAT_CROSSBOWS: return "\xE5\x8D\x81\xE5\xAD\x97\xE5\xBC\xA9";
+        case STAT_TURRETS: return "\xE7\x82\xAE\xE5\xA1\x94";
+        case STAT_FRIENDLY_FIRE: return "\xE7\xB2\xBE\xE5\x87\x86\xE5\xB0\x84\xE5\x87\xBB";
+        case STAT_MEDIC: return "\xE6\x88\x98\xE5\x9C\xB0\xE5\x8C\xBB\xE7\x94\x9F";
+        case STAT_ROBOTICS: return "\xE6\x9C\xBA\xE5\x99\xA8\xE4\xBA\xBA\xE5\xAD\xA6";
+        case STAT_ATHLETICS: return "\xE5\xA5\x94\xE8\xB7\x91";
+        case STAT_SWIMMING: return "\xE6\xB8\xB8\xE6\xB3\xB3";
+        case STAT_THIEVING: return "\xE5\x81\xB7\xE7\xAA\x83";
+        case STAT_TOUGHNESS: return "\xE9\x9F\xA7\xE6\x80\xA7";
+        case STAT_MARTIALARTS: return "\xE6\xAD\xA6\xE6\x9C\xAF";
+        default: return "";
+        }
     }
 
-    bool IsSkillsHeader(const std::string& text)
+    typedef std::map<std::string, std::string> TooltipTranslations;
+
+    unsigned long ReadCatalogWord(const unsigned char* bytes, bool bigEndian)
     {
-        return text == "[Skills]" ||
-               text == "[Skill]" ||
-               text == skillsJapanese;
+        unsigned long word = 0;
+        for (int i = 0; i < 4; ++i)
+            word = (word << 8) | bytes[bigEndian ? i : 3 - i];
+        return word;
     }
 
-    bool IsCoverageHeader(const std::string& text)
+    bool ReadCatalogString(const std::vector<unsigned char>& bytes, size_t entry,
+                           bool bigEndian, std::string& value)
     {
-        return text == "[Coverage]" ||
-               text == "[No coverage]" ||
-               text == "[No Coverage]" ||
-               text == coverageJapanese ||
-               text == noCoverageJapanese;
+        const size_t length = ReadCatalogWord(&bytes[entry], bigEndian);
+        const size_t offset = ReadCatalogWord(&bytes[entry + 4], bigEndian);
+        if (offset >= bytes.size() || length >= bytes.size() - offset ||
+            bytes[offset + length] != 0)
+            return false;
+
+        const char* first = reinterpret_cast<const char*>(&bytes[offset]);
+        const char* stop = static_cast<const char*>(memchr(first, 0, length));
+        value.assign(first, stop ? stop - first : length);
+        return true;
+    }
+
+    bool ParseTooltipCatalog(const std::vector<unsigned char>& bytes, TooltipTranslations& output)
+    {
+        if (bytes.size() < 28)
+            return false;
+
+        const unsigned long magic = ReadCatalogWord(&bytes[0], false);
+        const bool bigEndian = magic == 0xde120495UL;
+        if (magic != 0x950412deUL && !bigEndian)
+            return false;
+        if ((ReadCatalogWord(&bytes[4], bigEndian) >> 16) > 1)
+            return false;
+
+        const size_t count = ReadCatalogWord(&bytes[8], bigEndian);
+        const size_t originals = ReadCatalogWord(&bytes[12], bigEndian);
+        const size_t translations = ReadCatalogWord(&bytes[16], bigEndian);
+        if (originals > bytes.size() || translations > bytes.size() ||
+            count > (bytes.size() - originals) / 8 || count > (bytes.size() - translations) / 8)
+            return false;
+
+        TooltipTranslations parsed;
+        for (size_t i = 0; i < count; ++i)
+        {
+            std::string key, value;
+            if (!ReadCatalogString(bytes, originals + i * 8, bigEndian, key) ||
+                !ReadCatalogString(bytes, translations + i * 8, bigEndian, value))
+                return false;
+
+            // 画面の固定ラベルは文脈なしの単数形を照合する。
+            if (!key.empty() && !value.empty() && key.find('\004') == std::string::npos)
+                parsed.insert(std::make_pair(key, value));
+        }
+        if (parsed.empty())
+            return false;
+        output.swap(parsed);
+        return true;
+    }
+
+    bool LoadTooltipCatalog(const std::wstring& folder, TooltipTranslations& output)
+    {
+        if (folder.empty())
+            return false;
+
+        wchar_t executable[MAX_PATH];
+        const DWORD length = GetModuleFileNameW(NULL, executable, MAX_PATH);
+        if (!length || length >= MAX_PATH)
+            return false;
+
+        const wchar_t* fileName = wcsrchr(executable, L'\\');
+        if (!fileName)
+            return false;
+        std::wstring gameDirectory(executable, fileName + 1 - executable);
+        const std::wstring loaderFolder = L"\\RE_Kenshi\\";
+        // RE_Kenshi 配下の実行ファイルからは、親にあるゲーム本体の locale を読む。
+        if (gameDirectory.size() >= loaderFolder.size() &&
+            _wcsicmp(gameDirectory.c_str() + gameDirectory.size() - loaderFolder.size(),
+                     loaderFolder.c_str()) == 0)
+        {
+            gameDirectory.erase(gameDirectory.size() - loaderFolder.size() + 1);
+        }
+
+        const std::wstring path = gameDirectory + L"locale\\" + folder + L"\\LC_MESSAGES\\main.mo";
+        FILE* input = NULL;
+        if (_wfopen_s(&input, path.c_str(), L"rb") != 0 || !input)
+            return false;
+
+        // 読み込みに失敗してもツールチップは従来どおり表示する。
+        std::vector<unsigned char> bytes;
+        if (fseek(input, 0, SEEK_END) == 0)
+        {
+            const long size = ftell(input);
+            if (size >= 28 && size <= 16 * 1024 * 1024 && fseek(input, 0, SEEK_SET) == 0)
+            {
+                try
+                {
+                    bytes.resize(static_cast<size_t>(size));
+                }
+                catch (...)
+                {
+                    fclose(input);
+                    throw;
+                }
+                if (fread(&bytes[0], 1, bytes.size(), input) != bytes.size())
+                    bytes.clear();
+            }
+        }
+        fclose(input);
+        return ParseTooltipCatalog(bytes, output);
+    }
+
+    struct CachedTooltipCatalog
+    {
+        bool loaded;
+        TooltipTranslations translations;
+
+        CachedTooltipCatalog() : loaded(false) {}
+    };
+
+    const char* FindGameTooltipText(TooltipLanguage language, const std::string& english)
+    {
+        const TooltipLocale* locale = GetAdditionalTooltipLocale(language);
+        if (!locale)
+            return NULL;
+
+        // ツールチップを組み立てるUIスレッドで、言語ごとに初回だけ読み込む。
+        static CachedTooltipCatalog catalogs[additionalTooltipLocaleCount];
+        CachedTooltipCatalog& catalog = catalogs[locale - additionalTooltipLocales];
+        if (!catalog.loaded)
+        {
+            catalog.loaded = true;
+            const LocaleManager* manager = LocaleManager::getInstance();
+            const LocaleInfo* active = manager ? manager->getCurrentLocale() : NULL;
+            const std::string id = active ? active->id : "";
+            std::wstring folder;
+            if (id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == std::string::npos)
+                folder.assign(id.begin(), id.end());
+
+            const bool loaded = LoadTooltipCatalog(folder, catalog.translations) ||
+                (folder != locale->folder && LoadTooltipCatalog(locale->folder, catalog.translations)) ||
+                LoadTooltipCatalog(std::wstring(locale->code, locale->code + 2), catalog.translations);
+            char message[160];
+            sprintf_s(message, sizeof(message), "[ESE] UI language %s catalog=%d",
+                locale->code, loaded ? 1 : 0);
+            WriteLog(message);
+        }
+
+        const TooltipTranslations::const_iterator found = catalog.translations.find(english);
+        return found != catalog.translations.end() ? found->second.c_str() : NULL;
+    }
+
+    const char* AlternateStatCaption(StatsEnumerated stat)
+    {
+        switch (stat)
+        {
+        case STAT_MELEE_ATTACK: return "Melee Attack";
+        case STAT_MELEE_DEFENCE: return "Melee Defence";
+        case STAT_MARTIALARTS: return "Martial Arts";
+        case STAT_MEDIC: return "Field Medic";
+        case STAT_FRIENDLY_FIRE: return "Precision Shooting";
+        case STAT_SMITHING_WEAPON: return "Weapon Smith";
+        case STAT_SMITHING_ARMOUR: return "Armour Smith";
+        case STAT_SMITHING_BOW: return "Crossbow Smith";
+        default: return NULL;
+        }
+    }
+
+    std::string GetEquipmentStatLabel(StatsEnumerated stat, TooltipLanguage language,
+                                      const char* japanese, const char* english)
+    {
+        if (language == TOOLTIP_ENGLISH)
+            return english;
+        if (language == TOOLTIP_JAPANESE)
+            return japanese;
+
+        const CharacterStatsWindow::Stat* entry = gui && !gui->characterStatsWindows.empty()
+            ? CharacterStatsWindow::getStat(stat) : NULL;
+        if (language == TOOLTIP_SIMPLIFIED_CHINESE)
+        {
+            if (entry && HasHanCharacters(entry->name))
+                return entry->name + " (ESE)";
+
+            const char* fallback = SimplifiedChineseStatName(stat);
+            return *fallback ? std::string(fallback) + " (ESE)" : english;
+        }
+
+        // 能力画面の名前を優先し、画面を開く前は本体のUI翻訳から探す。
+        const std::string key(english, strlen(english) - strlen(" (ESE)"));
+        const char* alternate = AlternateStatCaption(stat);
+        if (entry && !entry->name.empty() &&
+            _stricmp(entry->name.c_str(), key.c_str()) != 0)
+        {
+            const char* translated = FindGameTooltipText(language, entry->name);
+            return (translated ? std::string(translated) : entry->name) + " (ESE)";
+        }
+
+        const char* translated = FindGameTooltipText(language, key);
+        if (!translated && alternate)
+            translated = FindGameTooltipText(language, alternate);
+        return translated ? std::string(translated) + " (ESE)" : english;
+    }
+
+    const char* skillsSimplifiedChinese = "\xE3\x80\x96\xE6\x8A\x80\xE8\x83\xBD\xE3\x80\x97";
+
+    std::string GetSkillsHeader(TooltipLanguage language)
+    {
+        if (language == TOOLTIP_JAPANESE)
+            return skillsJapanese;
+        if (language == TOOLTIP_SIMPLIFIED_CHINESE)
+            return skillsSimplifiedChinese;
+
+        const char* translated = FindGameTooltipText(language, "[Skills]");
+        if (translated)
+            return translated;
+        translated = FindGameTooltipText(language, "Skills");
+        return translated ? "[" + std::string(translated) + "]" : "[Skills]";
+    }
+
+    bool MatchesGameHeader(const std::string& text, TooltipLanguage language, const char* english)
+    {
+        const std::string bracketed = "[" + std::string(english) + "]";
+        const char* translated = FindGameTooltipText(language, bracketed);
+        if (translated && text == translated)
+            return true;
+        translated = FindGameTooltipText(language, english);
+        return translated && (text == translated || text == "[" + std::string(translated) + "]");
+    }
+
+    bool IsSkillsHeader(const std::string& text, TooltipLanguage language)
+    {
+        return text == "[Skills]" || text == "[Skill]" ||
+               text == skillsJapanese || text == skillsSimplifiedChinese ||
+               text == "[\xE6\x8A\x80\xE8\x83\xBD]" ||
+               MatchesGameHeader(text, language, "Skills") ||
+               MatchesGameHeader(text, language, "Skill");
+    }
+
+    bool IsCoverageHeader(const std::string& text, TooltipLanguage language)
+    {
+        return text == "[Coverage]" || text == "[No coverage]" ||
+               text == "[No Coverage]" || text == coverageJapanese ||
+               text == noCoverageJapanese ||
+               text == "[\xE8\xA6\x86\xE7\x9B\x96]" || text == "[\xE6\x97\xA0\xE9\x93\xA0\xE7\x94\xB2\xE8\xA6\x86\xE7\x9B\x96]" ||
+               text == "\xE3\x80\x96\xE8\xA6\x86\xE7\x9B\x96\xE3\x80\x97" || text == "\xE3\x80\x96\xE6\x97\xA0\xE9\x93\xA0\xE7\x94\xB2\xE8\xA6\x86\xE7\x9B\x96\xE3\x80\x97" ||
+               MatchesGameHeader(text, language, "Coverage") ||
+               MatchesGameHeader(text, language, "Armour Coverage") ||
+               MatchesGameHeader(text, language, "No coverage") ||
+               MatchesGameHeader(text, language, "No Coverage") ||
+               MatchesGameHeader(text, language, "No Armour Coverage");
     }
 
     bool IsSectionHeader(const std::string& text)
@@ -1171,11 +1521,10 @@ namespace
         const TooltipLines& lines,
         size_t& position,
         bool& addHeader,
-        bool& japanese
+        TooltipLanguage language
     )
     {
         addHeader = false;
-        japanese = false;
 
         // 既存のスキル欄があれば、その中に補正を追加する。
         for (size_t i = 0; i < lines.size(); ++i)
@@ -1183,10 +1532,8 @@ namespace
             const std::string text =
                 StripTooltipColour(lines[i].s1);
 
-            if (!IsSkillsHeader(text))
+            if (!IsSkillsHeader(text, language))
                 continue;
-
-            japanese = text == skillsJapanese;
 
             position = i + 1;
 
@@ -1205,12 +1552,8 @@ namespace
             const std::string text =
                 StripTooltipColour(lines[i].s1);
 
-            if (!IsCoverageHeader(text))
+            if (!IsCoverageHeader(text, language))
                 continue;
-
-            japanese =
-                text == coverageJapanese ||
-                text == noCoverageJapanese;
 
             position = i + 1;
 
@@ -1371,6 +1714,28 @@ namespace
         return true;
     }
 
+    // 能力画面を左の列から順に読み、各列の上から下へ並べる。
+    const StatsEnumerated equipmentTooltipOrder[] =
+    {
+        STAT_STRENGTH, STAT_TOUGHNESS, STAT_DEXTERITY, STAT_PERCEPTION,
+        STAT_MELEE_ATTACK, STAT_MELEE_DEFENCE, STAT_DODGE, STAT_MARTIALARTS,
+        STAT_TURRETS, STAT_CROSSBOWS, STAT_FRIENDLY_FIRE,
+        STAT_STEALTH, STAT_LOCKPICKING, STAT_THIEVING, STAT_ASSASSINATION,
+        STAT_ATHLETICS, STAT_SWIMMING,
+        STAT_MEDIC, STAT_ENGINEERING, STAT_ROBOTICS, STAT_SCIENCE,
+        STAT_SMITHING_WEAPON, STAT_SMITHING_ARMOUR, STAT_SMITHING_BOW,
+        STAT_LABOURING, STAT_FARMING, STAT_COOKING
+    };
+
+    struct EquipmentTooltipModifier
+    {
+        StatsEnumerated stat;
+        const char* japanese;
+        const char* english;
+        float multiplier;
+        float addition;
+    };
+
     void AppendEquipmentTooltip(
         const Item* item,
         TooltipLines& lines,
@@ -1413,92 +1778,68 @@ namespace
             float flatBonus[STAT_END] = {};
             ReadConfiguredFlatBonuses(data, flatBonus);
 
-            float configuredValues[configuredStatCount];
-            bool configuredStatsNeutral = true;
+            const EquipmentTooltipModifier dedicated[] =
+            {
+                {STAT_STRENGTH, strengthJapanese, "Strength (ESE)", strength, strengthAdd},
+                {STAT_STEALTH, stealthJapanese, "Stealth (ESE)", stealth, flatBonus[STAT_STEALTH]},
+                {STAT_ASSASSINATION, "\xE6\x9A\x97\xE6\xAE\xBA (ESE)", "Assassination (ESE)", assassination, flatBonus[STAT_ASSASSINATION]},
+                {STAT_DEXTERITY, "\xE5\x99\xA8\xE7\x94\xA8\xE3\x81\x95 (ESE)", "Dexterity (ESE)", dexterity, dexterityAdd},
+                {STAT_DODGE, "\xE5\x9B\x9E\xE9\x81\xBF (ESE)", "Dodge (ESE)", dodge, flatBonus[STAT_DODGE]},
+                {STAT_MELEE_ATTACK, "\xE8\xBF\x91\xE6\x8E\xA5\xE6\x94\xBB\xE6\x92\x83 (ESE)", "Melee attack (ESE)", meleeAttack, flatBonus[STAT_MELEE_ATTACK]},
+                {STAT_MELEE_DEFENCE, "\xE8\xBF\x91\xE6\x8E\xA5\xE9\x98\xB2\xE5\xBE\xA1 (ESE)", "Melee defence (ESE)", meleeDefence, flatBonus[STAT_MELEE_DEFENCE]},
+                {STAT_LOCKPICKING, "\xE3\x83\x94\xE3\x83\x83\xE3\x82\xAD\xE3\x83\xB3\xE3\x82\xB0 (ESE)", "Lockpicking (ESE)", lockpicking, flatBonus[STAT_LOCKPICKING]},
+                {STAT_SCIENCE, "\xE7\xA7\x91\xE5\xAD\xA6 (ESE)", "Science (ESE)", science, flatBonus[STAT_SCIENCE]},
+                {STAT_LABOURING, "\xE5\x8A\xB4\xE5\x83\x8D (ESE)", "Labouring (ESE)", labouring, flatBonus[STAT_LABOURING]}
+            };
+
+            EquipmentTooltipModifier modifiers[STAT_END] = {};
+            for (size_t i = 0; i < sizeof(dedicated) / sizeof(dedicated[0]); ++i)
+                modifiers[dedicated[i].stat] = dedicated[i];
+
             for (size_t i = 0; i < configuredStatCount; ++i)
             {
-                configuredValues[i] = ReadMultiplier(data, configuredStats[i].key);
-                configuredStatsNeutral = configuredStatsNeutral && configuredValues[i] == 1.0f;
+                const ConfiguredStat& config = configuredStats[i];
+                const EquipmentTooltipModifier modifier =
+                {
+                    config.stat, config.japaneseLabel, config.englishLabel,
+                    ReadMultiplier(data, config.key), flatBonus[config.stat]
+                };
+                modifiers[config.stat] = modifier;
             }
 
-            for (size_t i = 0; i < flatBonusStatCount; ++i)
+            const size_t orderCount = sizeof(equipmentTooltipOrder) / sizeof(equipmentTooltipOrder[0]);
+            std::string labels[orderCount];
+            bool hasRows = false;
+            bool languageKnown = false;
+            TooltipLanguage language = TOOLTIP_ENGLISH;
+
+            for (size_t i = 0; i < orderCount; ++i)
             {
-                configuredStatsNeutral = configuredStatsNeutral &&
-                    flatBonus[flatBonusStats[i].stat] == 0.0f;
+                const EquipmentTooltipModifier& modifier = modifiers[equipmentTooltipOrder[i]];
+                if (!modifier.english || !IsValidMultiplier(modifier.multiplier) ||
+                    !_finite(modifier.addition) ||
+                    (modifier.multiplier == 1.0f && modifier.addition == 0.0f))
+                    continue;
+
+                if (!languageKnown)
+                {
+                    language = GetTooltipLanguage();
+                    languageKnown = true;
+                }
+                const std::string label = GetEquipmentStatLabel(modifier.stat, language,
+                    modifier.japanese, modifier.english);
+                if (HasTooltipRow(lines, label))
+                    continue;
+
+                labels[i] = label;
+                hasRows = true;
             }
-
-            if (configuredStatsNeutral && strengthAdd == 0.0f &&
-                dexterityAdd == 0.0f && labouring == 1.0f && science == 1.0f && lockpicking == 1.0f && meleeDefence == 1.0f && meleeAttack == 1.0f && dodge == 1.0f && dexterity == 1.0f && assassination == 1.0f && strength == 1.0f &&
-                stealth == 1.0f)
-            {
-                return;
-            }
-
-            const bool japaneseLanguage =
-                IsJapaneseLanguage();
-
-            const std::string strengthLabel =
-                GetStrengthTooltipLabel(japaneseLanguage);
-
-            const std::string stealthLabel =
-                GetStealthTooltipLabel(japaneseLanguage);
-
-            const bool showStrength =
-                (strength != 1.0f || strengthAdd != 0.0f) &&
-                !HasTooltipRow(lines, strengthLabel);
-
-            const bool showStealth =
-                (stealth != 1.0f || flatBonus[STAT_STEALTH] != 0.0f) &&
-                !HasTooltipRow(lines, stealthLabel);
-
-            const std::string assassinationLabel = japaneseLanguage ?
-                "\xE6\x9A\x97\xE6\xAE\xBA (ESE)" : "Assassination (ESE)";
-            const bool showAssassination = (assassination != 1.0f || flatBonus[STAT_ASSASSINATION] != 0.0f) &&
-                !HasTooltipRow(lines, assassinationLabel);
-
-            const std::string dexterityLabel = japaneseLanguage ?
-                "\xE5\x99\xA8\xE7\x94\xA8\xE3\x81\x95 (ESE)" : "Dexterity (ESE)";
-            const bool showDexterity = (dexterity != 1.0f || dexterityAdd != 0.0f) &&
-                !HasTooltipRow(lines, dexterityLabel);
-
-            const std::string dodgeLabel = japaneseLanguage ?
-                "\xE5\x9B\x9E\xE9\x81\xBF (ESE)" : "Dodge (ESE)";
-            const bool showDodge = (dodge != 1.0f || flatBonus[STAT_DODGE] != 0.0f) &&
-                !HasTooltipRow(lines, dodgeLabel);
-
-            const std::string meleeAttackLabel = japaneseLanguage ?
-                "\xE8\xBF\x91\xE6\x8E\xA5\xE6\x94\xBB\xE6\x92\x83 (ESE)" : "Melee attack (ESE)";
-            const bool showMeleeAttack = (meleeAttack != 1.0f || flatBonus[STAT_MELEE_ATTACK] != 0.0f) &&
-                !HasTooltipRow(lines, meleeAttackLabel);
-
-            const std::string meleeDefenceLabel = japaneseLanguage ?
-                "\xE8\xBF\x91\xE6\x8E\xA5\xE9\x98\xB2\xE5\xBE\xA1 (ESE)" : "Melee defence (ESE)";
-            const bool showMeleeDefence = (meleeDefence != 1.0f || flatBonus[STAT_MELEE_DEFENCE] != 0.0f) &&
-                !HasTooltipRow(lines, meleeDefenceLabel);
-
-            const std::string lockpickingLabel = japaneseLanguage ?
-                "\xE3\x83\x94\xE3\x83\x83\xE3\x82\xAD\xE3\x83\xB3\xE3\x82\xB0 (ESE)" : "Lockpicking (ESE)";
-            const bool showLockpicking = (lockpicking != 1.0f || flatBonus[STAT_LOCKPICKING] != 0.0f) &&
-                !HasTooltipRow(lines, lockpickingLabel);
-
-            const std::string scienceLabel = japaneseLanguage ?
-                "\xE7\xA7\x91\xE5\xAD\xA6 (ESE)" : "Science (ESE)";
-            const bool showScience = (science != 1.0f || flatBonus[STAT_SCIENCE] != 0.0f) &&
-                !HasTooltipRow(lines, scienceLabel);
-
-            const std::string labouringLabel = japaneseLanguage ?
-                "\xE5\x8A\xB4\xE5\x83\x8D (ESE)" : "Labouring (ESE)";
-            const bool showLabouring = (labouring != 1.0f || flatBonus[STAT_LABOURING] != 0.0f) &&
-                !HasTooltipRow(lines, labouringLabel);
-
-            if (!showStrength && !showStealth && !showAssassination &&
-                !showDexterity && !showDodge && !showMeleeAttack && !showMeleeDefence && !showLockpicking && !showScience && !showLabouring && configuredStatsNeutral)
+            if (!hasRows)
                 return;
 
             size_t position = lines.size();
 
             bool addHeader = false;
-            bool japanese = false;
             bool fallback = false;
 
             if (std::string(source) == "Armour")
@@ -1507,7 +1848,7 @@ namespace
                     lines,
                     position,
                     addHeader,
-                    japanese))
+                    language))
                 {
                     fallback = true;
                     position = lines.size();
@@ -1535,7 +1876,7 @@ namespace
             if (addHeader)
             {
                 StringPair header(
-                    japaneseLanguage ? skillsJapanese : "[Skills]",
+                    GetSkillsHeader(language),
                     ""
                 );
 
@@ -1550,86 +1891,12 @@ namespace
                 ++insertedCount;
             }
 
-            if (showStrength &&
-                InsertTooltipMultiplier(
-                    lines,
-                    position,
-                    lightBackground,
-                    strengthLabel,
-                    strength, strengthAdd))
+            for (size_t i = 0; i < orderCount; ++i)
             {
-                ++insertedCount;
-            }
-
-            if (showStealth &&
-                InsertTooltipMultiplier(
-                    lines,
-                    position,
-                    lightBackground,
-                    stealthLabel,
-                    stealth, flatBonus[STAT_STEALTH]))
-            {
-                ++insertedCount;
-            }
-
-            if (showAssassination &&
-                InsertTooltipMultiplier(lines, position, lightBackground, assassinationLabel, assassination, flatBonus[STAT_ASSASSINATION]))
-            {
-                ++insertedCount;
-            }
-
-            if (showDexterity &&
-                InsertTooltipMultiplier(lines, position, lightBackground, dexterityLabel, dexterity, dexterityAdd))
-            {
-                ++insertedCount;
-            }
-
-            if (showDodge &&
-                InsertTooltipMultiplier(lines, position, lightBackground, dodgeLabel, dodge, flatBonus[STAT_DODGE]))
-            {
-                ++insertedCount;
-            }
-
-            if (showMeleeAttack &&
-                InsertTooltipMultiplier(lines, position, lightBackground, meleeAttackLabel, meleeAttack, flatBonus[STAT_MELEE_ATTACK]))
-            {
-                ++insertedCount;
-            }
-
-            if (showMeleeDefence &&
-                InsertTooltipMultiplier(lines, position, lightBackground, meleeDefenceLabel, meleeDefence, flatBonus[STAT_MELEE_DEFENCE]))
-            {
-                ++insertedCount;
-            }
-
-            if (showLockpicking &&
-                InsertTooltipMultiplier(lines, position, lightBackground, lockpickingLabel, lockpicking, flatBonus[STAT_LOCKPICKING]))
-            {
-                ++insertedCount;
-            }
-
-            if (showScience &&
-                InsertTooltipMultiplier(lines, position, lightBackground, scienceLabel, science, flatBonus[STAT_SCIENCE]))
-            {
-                ++insertedCount;
-            }
-
-            if (showLabouring &&
-                InsertTooltipMultiplier(lines, position, lightBackground, labouringLabel, labouring, flatBonus[STAT_LABOURING]))
-            {
-                ++insertedCount;
-            }
-
-            for (size_t i = 0; i < configuredStatCount; ++i)
-            {
-                const float addition = flatBonus[configuredStats[i].stat];
-                if (configuredValues[i] == 1.0f && addition == 0.0f)
-                    continue;
-
-                const std::string label = japaneseLanguage ?
-                    configuredStats[i].japaneseLabel : configuredStats[i].englishLabel;
-                if (!HasTooltipRow(lines, label) &&
-                    InsertTooltipMultiplier(lines, position, lightBackground, label, configuredValues[i], addition))
+                const EquipmentTooltipModifier& modifier = modifiers[equipmentTooltipOrder[i]];
+                if (!labels[i].empty() &&
+                    InsertTooltipMultiplier(lines, position, lightBackground, labels[i],
+                        modifier.multiplier, modifier.addition))
                 {
                     ++insertedCount;
                 }
@@ -1847,6 +2114,47 @@ namespace
     const char* equipmentModifierEN =
         "Equipment Modifier (ESE):";
 
+    const char* equipmentModifierZH = "\xE8\xA3\x85\xE5\xA4\x87\xE4\xBF\xAE\xE6\xAD\xA3 (ESE)\xEF\xBC\x9A";
+
+    const char* GetEquipmentModifierLabel(TooltipLanguage language)
+    {
+        const TooltipLocale* locale = GetAdditionalTooltipLocale(language);
+        if (locale)
+            return locale->modifierLabel;
+        if (language == TOOLTIP_SIMPLIFIED_CHINESE)
+            return equipmentModifierZH;
+        return language == TOOLTIP_JAPANESE ? equipmentModifierJP : equipmentModifierEN;
+    }
+
+    std::string TrimTooltipLabel(const std::string& text)
+    {
+        const size_t start = text.find_first_not_of(" \t");
+        size_t end = text.find_last_not_of(" \t:");
+        if (start == std::string::npos || end == std::string::npos || end < start)
+            return "";
+
+        const char* fullWidthColon = "\xEF\xBC\x9A";
+        if (end >= 2 && text.compare(end - 2, 3, fullWidthColon) == 0)
+        {
+            if (end - 2 <= start)
+                return "";
+            end = text.find_last_not_of(" \t", end - 3);
+        }
+        return end != std::string::npos && end >= start
+            ? text.substr(start, end - start + 1) : "";
+    }
+
+    bool MatchesGameLabel(const std::string& label, TooltipLanguage language, const char* english)
+    {
+        const char* translated = FindGameTooltipText(language, english);
+        if (translated && TrimTooltipLabel(label) == TrimTooltipLabel(translated))
+            return true;
+
+        const std::string key = std::string(english) + ":";
+        translated = FindGameTooltipText(language, key);
+        return translated && TrimTooltipLabel(label) == TrimTooltipLabel(translated);
+    }
+
     const char* totalLabelJP =
         "\xE5\x90\x88\xE8\xA8\x88:";
 
@@ -1925,14 +2233,16 @@ namespace
         return hash;
     }
 
-    bool IsStatTotalLabel(const std::string& label)
+    bool IsStatTotalLabel(const std::string& label, TooltipLanguage language)
     {
         const std::string plain =
             StripTooltipColour(label);
 
         return plain == totalLabelJP ||
                plain == "Total:" ||
-               plain == "Total";
+               plain == "Total" ||
+               plain == "\xE6\x80\xBB\xE8\xAE\xA1\xEF\xBC\x9A" || plain == "\xE6\x80\xBB\xE8\xAE\xA1:" || plain == "\xE6\x80\xBB\xE8\xAE\xA1" ||
+               MatchesGameLabel(plain, language, "Total");
     }
 
     bool IsESEStatTooltipLabel(
@@ -1942,8 +2252,15 @@ namespace
         const std::string plain =
             StripTooltipColour(label);
 
-        return plain == equipmentModifierJP ||
-               plain == equipmentModifierEN;
+        if (plain == equipmentModifierJP || plain == equipmentModifierEN ||
+            plain == equipmentModifierZH)
+            return true;
+        for (size_t i = 0; i < additionalTooltipLocaleCount; ++i)
+        {
+            if (plain == additionalTooltipLocales[i].modifierLabel)
+                return true;
+        }
+        return false;
     }
 
     int FindStatTooltipInsertPosition(
@@ -1951,6 +2268,7 @@ namespace
     )
     {
         int position = -1;
+        const TooltipLanguage language = GetTooltipLanguage();
 
         for (uint32_t i = 0; i < lines.size(); ++i)
         {
@@ -1958,10 +2276,13 @@ namespace
                 return -1;
 
             const std::string label = StripTooltipColour(lines[i].s1);
-            if (IsStatTotalLabel(label) ||
+            if (IsStatTotalLabel(label, language) ||
                 (stat == STAT_DODGE &&
                     (label == "-End total:" || label == "End total:" ||
-                     label == "-" + std::string(totalLabelJP))))
+                     label == "-" + std::string(totalLabelJP) ||
+                     MatchesGameLabel(label, language, "-End total") ||
+                     MatchesGameLabel(label, language, "End total") ||
+                     label == "- \xE6\x80\xBB\xE8\xAE\xA1\xEF\xBC\x9A" || label == "-\xE6\x80\xBB\xE8\xAE\xA1\xEF\xBC\x9A")))
             {
                 if (position >= 0)
                     return -1;
@@ -2167,10 +2488,8 @@ namespace
                 )
             );
 
-            const std::string label =
-                IsJapaneseLanguage() ?
-                    equipmentModifierJP :
-                    equipmentModifierEN;
+            const TooltipLanguage language = GetTooltipLanguage();
+            const std::string label = GetEquipmentModifierLabel(language);
 
             const std::string value = FormatEquipmentModifier(multiplier, addition, false);
 
@@ -5116,7 +5435,9 @@ namespace
             "\xE9\x81\x8B\xE5\x8B\x95\xE8\x83\xBD\xE5\x8A\x9B";
         const char* const japaneseWithColon =
             "\xE9\x81\x8B\xE5\x8B\x95\xE8\x83\xBD\xE5\x8A\x9B\xEF\xBC\x9A";
-        return label == japanese || label == japaneseWithColon || label == "Athletics";
+        return label == japanese || label == japaneseWithColon || label == "Athletics" ||
+               MatchesGameLabel(label, GetTooltipLanguage(), "Athletics") ||
+               label == "\xE5\xA5\x94\xE8\xB7\x91" || label == "\xE5\xA5\x94\xE8\xB7\x91\xEF\xBC\x9A" || label == "\xE8\xBF\x90\xE5\x8A\xA8\xE6\x8A\x80\xE8\x83\xBD" || label == "\xE8\xBF\x90\xE5\x8A\xA8\xE6\x8A\x80\xE8\x83\xBD\xEF\xBC\x9A";
     }
 
     volatile LONG meleeHudFormatLogCount = 0;
@@ -5199,10 +5520,17 @@ namespace
         const char* const firstAid = "\xE5\xBF\x9C\xE6\x80\xA5\xE5\x87\xA6\xE7\xBD\xAE";
         const char* const medic = "\xE5\x8C\xBB\xE7\x99\x82";
         const char* const fullColon = "\xEF\xBC\x9A";
+        const TooltipLanguage language = GetTooltipLanguage();
         return plain == firstAid || plain == medic ||
             plain == std::string(firstAid) + fullColon ||
             plain == std::string(medic) + fullColon ||
-            plain == "First Aid" || plain == "Field Medic" || plain == "Medic";
+            plain == "First Aid" || plain == "Field Medic" || plain == "Medic" ||
+            MatchesGameLabel(plain, language, "First Aid") ||
+            MatchesGameLabel(plain, language, "First aid") ||
+            MatchesGameLabel(plain, language, "Field medic") ||
+            MatchesGameLabel(plain, language, "Field Medic") ||
+            MatchesGameLabel(plain, language, "Medic") ||
+               plain == "\xE6\x80\xA5\xE6\x95\x91" || plain == "\xE6\x80\xA5\xE6\x95\x91\xEF\xBC\x9A" || plain == "\xE6\x88\x98\xE5\x9C\xB0\xE5\x8C\xBB\xE7\x94\x9F" || plain == "\xE6\x88\x98\xE5\x9C\xB0\xE5\x8C\xBB\xE7\x94\x9F\xEF\xBC\x9A";
     }
 
     volatile LONG medicHudLogCount = 0;
@@ -5375,10 +5703,15 @@ namespace
         if (last != std::string::npos)
             plain.erase(last + 1);
 
+        const TooltipLanguage language = GetTooltipLanguage();
         const bool dexterity = plain == "Dexterity" || plain == "DEXTERITY" ||
-            plain == "\xE5\x99\xA8\xE7\x94\xA8\xE3\x81\x95";
+            plain == "\xE5\x99\xA8\xE7\x94\xA8\xE3\x81\x95" ||
+            MatchesGameLabel(plain, language, "Dexterity") ||
+            MatchesGameLabel(plain, language, "DEXTERITY");
         const bool dodge = plain == "Dodge" || plain == "DODGE" ||
-            plain == "\xE5\x9B\x9E\xE9\x81\xBF";
+            plain == "\xE5\x9B\x9E\xE9\x81\xBF" ||
+            MatchesGameLabel(plain, language, "Dodge") ||
+            MatchesGameLabel(plain, language, "DODGE");
         if (dexterity || dodge)
         {
             DataPanelLine* const row = ToughnessStatRow_Original(self, label, value, category);
@@ -5399,7 +5732,9 @@ namespace
 
         const char* const japanese =
             "\xE6\x89\x93\xE3\x81\x9F\xE3\x82\x8C\xE5\xBC\xB7\xE3\x81\x95";
-        if (plain != japanese && plain != "Toughness" && plain != "TOUGHNESS")
+        if (plain != japanese && plain != "Toughness" && plain != "TOUGHNESS" &&
+            !MatchesGameLabel(plain, language, "Toughness") &&
+            !MatchesGameLabel(plain, language, "TOUGHNESS"))
             return ToughnessStatRow_Original(self, label, value, category);
 
         const float multiplier = toughnessDisplay.multiplier;
@@ -7650,7 +7985,7 @@ namespace
 __declspec(dllexport) void startPlugin()
 {
     InstallFencingDiagnostics();
-    WriteLog("[ESE] EquipmentStatExtension v0.0.103-DarkUiPalette");
+    WriteLog("[ESE] EquipmentStatExtension v0.0.106-TooltipStatOrder");
     darkUiFromConfig = ReadDarkUiFromConfig();
     InstallComaThresholdDiagnostics();
     InstallKOTimerDiagnostics();
