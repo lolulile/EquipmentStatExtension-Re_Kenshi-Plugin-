@@ -42,6 +42,7 @@
 #include <kenshi/Inventory.h>
 #include <kenshi/Item.h>
 #include <kenshi/Gear.h>
+#include <kenshi/GunClass.h>
 #include <kenshi/GameData.h>
 #include <kenshi/util/StringPair.h>
 #include <kenshi/util/lektor.h>
@@ -84,6 +85,16 @@ namespace
     SRWLOCK logLock = SRWLOCK_INIT;
 
     __declspec(thread) bool inspecting = false;
+
+    const std::string hungerRateKey("ese hunger rate mult");
+    volatile LONG hungerRateEnabled = 0;
+    const std::string healRateKey("ese heal rate mult");
+    const std::string darknessReductionKey("ese darkness penalty reduction");
+    volatile LONG darknessReductionEnabled = 0;
+    volatile LONG healRateEnabled = 0;
+
+    const std::string indoorCombatSpeedKey("ese indoor combat speed mult");
+    volatile LONG indoorCombatSpeedEnabled = 0;
 
     const std::string strengthKey("ese strength mult");
     const std::string strengthAddKey("ese strength bonus");
@@ -167,6 +178,21 @@ namespace
     };
     const size_t flatBonusStatCount = sizeof(flatBonusStats) / sizeof(flatBonusStats[0]);
 
+    struct WeatherProtectionField
+    {
+        WeatherAffecting weather;
+        std::string key;
+    };
+
+    const WeatherProtectionField weatherProtectionFields[] = {
+        { WA_ACID, "ese acid protection" },
+        { WA_BURNING, "ese burning protection" },
+        { WA_DUSTSTORM, "ese duststorm protection" },
+        { WA_GAS, "ese gas protection" }
+    };
+    const size_t weatherProtectionFieldCount =
+        sizeof(weatherProtectionFields) / sizeof(weatherProtectionFields[0]);
+
     struct Modifiers
     {
         float strength;
@@ -183,6 +209,12 @@ namespace
         float configured[configuredStatCount];
         float flatBonus[STAT_END];
         float meleeAttack;
+        float indoorAccessorySpeed;
+        float hungerRate;
+        float healRate;
+        float darknessReduction;
+        float criticalEquipmentChance;
+        float weatherDeltas[weatherProtectionFieldCount];
 
         Modifiers()
             : strength(1.0f),
@@ -196,12 +228,17 @@ namespace
               lockpicking(1.0f),
               science(1.0f),
               labouring(1.0f),
-              meleeAttack(1.0f)
+              meleeAttack(1.0f),
+              indoorAccessorySpeed(1.0f),
+              hungerRate(1.0f),
+              healRate(1.0f), darknessReduction(0.0f), criticalEquipmentChance(0.0f)
         {
             for (size_t i = 0; i < configuredStatCount; ++i)
                 configured[i] = 1.0f;
             for (size_t i = 0; i < STAT_END; ++i)
                 flatBonus[i] = 0.0f;
+            for (size_t i = 0; i < weatherProtectionFieldCount; ++i)
+                weatherDeltas[i] = 0.0f;
         }
     };
 
@@ -343,6 +380,110 @@ namespace
         return value;
     }
 
+    float ReadHungerRateMultiplier(const GameData* data)
+    {
+        if (!data)
+            return 1.0f;
+
+        // 空腹率では負の倍率も有効。通常の減少を回復方向に反転させる設定として扱う。
+        const auto entry = data->fdata.find(hungerRateKey);
+        return entry != data->fdata.end() && _finite(entry->second) ? entry->second : 1.0f;
+    }
+
+    float ReadCriticalChance(const GameData* data)
+    {
+        if (!data) return 0.0f;
+        switch (data->type) {
+        case WEAPON: case CROSSBOW: case ARMOUR: case CONTAINER: case ITEM: case LIMB_REPLACEMENT: break;
+        default: return 0.0f;
+        }
+        const auto entry = data->fdata.find("ese critical hit chance");
+        if (entry == data->fdata.end() || !_finite(entry->second) || entry->second <= 0.0f) return 0.0f;
+        return entry->second < 1.0f ? entry->second : 1.0f;
+    }
+
+    float ReadCrossbowArmourPenetration(const GameData* data)
+    {
+        if (!data || data->type != CROSSBOW)
+            return 0.0f;
+        const auto entry = data->fdata.find("armour penetration");
+        if (entry == data->fdata.end() || !_finite(entry->second))
+            return 0.0f;
+        return (std::min)(1.0f, entry->second);
+    }
+
+    bool crossbowHarpoonReady = false;
+    bool crossbowShotReady = false;
+
+    float ReadDarknessReduction(const GameData* data)
+    {
+        if (!data) return 0.0f;
+        const auto entry = data->fdata.find(darknessReductionKey);
+        if (entry == data->fdata.end() || !_finite(entry->second) || entry->second <= 0.0f)
+            return 0.0f;
+        return entry->second < 1.0f ? entry->second : 1.0f;
+    }
+
+    bool ReadWeatherProtection(const GameData* data, size_t field, float& fraction)
+    {
+        if (!data)
+            return false;
+
+        const auto entry = data->fdata.find(weatherProtectionFields[field].key);
+        if (entry == data->fdata.end() || !_finite(entry->second) ||
+            entry->second < 0.0f || entry->second > 1.0f)
+            return false;
+
+        // バニラと同じ 0～1 の保護率を、単位変換をせずに渡す。
+        fraction = entry->second;
+        return true;
+    }
+
+    void AccumulateWeatherProtection(const Item* item, const GameData* data, Modifiers& result)
+    {
+        switch (data->type)
+        {
+        case ARMOUR:
+        case WEAPON:
+        case CROSSBOW:
+        case CONTAINER:
+        case ITEM:
+        case LIMB_REPLACEMENT:
+            break;
+        default:
+            return;
+        }
+
+        const Armour* const armour = data->type == ARMOUR ? static_cast<const Armour*>(item) : NULL;
+        for (size_t field = 0; field < weatherProtectionFieldCount; ++field)
+        {
+            float configured;
+            if (!ReadWeatherProtection(data, field, configured))
+                continue;
+
+            // 防具は元の保護率との差分を加える。他の装備は設定値をそのまま加える。
+            const WeatherAffecting weather = weatherProtectionFields[field].weather;
+            const float native = armour && armour->weatherProtections.count(weather)
+                ? armour->weatherProtectionAmount : 0.0f;
+            if (_finite(native))
+                result.weatherDeltas[field] += configured - native;
+        }
+    }
+
+    bool ReadIndoorCombatSpeed(const GameData* data, float& multiplier)
+    {
+        if (!data)
+            return false;
+
+        const auto entry = data->fdata.find(indoorCombatSpeedKey);
+        // 1.0 は追加補正なし。項目のない防具と同様に通常倍率を使う。
+        if (entry == data->fdata.end() || !IsValidMultiplier(entry->second) || entry->second == 1.0f)
+            return false;
+
+        multiplier = entry->second;
+        return true;
+    }
+
     void EraseModifiers(const CharStats* stats)
     {
         if (!stats)
@@ -400,7 +541,8 @@ namespace
         const Item* item,
         std::set<const Item*>& seen,
         Modifiers& result,
-        bool installedLimb = false
+        bool installedLimb = false,
+        bool accessorySlot = false
     )
     {
         if (!item || (!installedLimb && !item->isEquipped))
@@ -413,6 +555,16 @@ namespace
 
         if (!data)
             return;
+
+        AccumulateWeatherProtection(item, data, result);
+        // Only the actual attacking weapon is added at impact, never spare weapons.
+        if (data->type != WEAPON && data->type != CROSSBOW)
+        {
+            result.criticalEquipmentChance += ReadCriticalChance(data);
+            if (result.criticalEquipmentChance > 1.0f) result.criticalEquipmentChance = 1.0f;
+        }
+        result.darknessReduction += ReadDarknessReduction(data);
+        if (result.darknessReduction > 1.0f) result.darknessReduction = 1.0f;
 
         // 装備の倍率は積、固定値は和として result に集計し、キャラクター単位の補正に使う。
         result.strength *=
@@ -432,7 +584,32 @@ namespace
         for (size_t i = 0; i < configuredStatCount; ++i)
             result.configured[i] *= ReadMultiplier(data, configuredStats[i].key);
         result.meleeAttack *= ReadMultiplier(data, meleeAttackKey);
+        result.hungerRate *= ReadHungerRateMultiplier(data);
+        const float healRate = ReadMultiplier(data, healRateKey);
+        result.healRate *= healRate;
+        if (healRate != 1.0f)
+        {
+            static volatile LONG healItemSamples = 0;
+            if (InterlockedCompareExchange(&healItemSamples, 0, 0) < 16 &&
+                InterlockedIncrement(&healItemSamples) <= 16)
+            {
+                char message[320];
+                sprintf_s(message, sizeof(message),
+                    "[ESE] HEAL_RATE_ITEM item=%s mult=%.6f combined=%.6f",
+                    data->stringID.c_str(), healRate, result.healRate);
+                WriteLog(message);
+            }
+        }
         ReadConfiguredFlatBonuses(data, result.flatBonus);
+
+        // 防具と戦闘中の武器は別経路で集計する。ここでは装備中の小物と義肢だけを加える。
+        float indoorSpeed;
+        if ((installedLimb || accessorySlot) &&
+            (data->type == CONTAINER || data->type == ITEM || data->type == LIMB_REPLACEMENT) &&
+            ReadIndoorCombatSpeed(data, indoorSpeed))
+        {
+            result.indoorAccessorySpeed *= indoorSpeed;
+        }
     }
 
     bool AllowNpcEquipmentSample(volatile LONG& count)
@@ -456,22 +633,34 @@ namespace
     }
 
     void StoreModifiers(
-        const CharStats* stats,
+        CharStats* stats,
         const Modifiers& result,
         const Character* character,
         const char* source
     )
     {
         bool changed = false;
+        float previousHealRate = 1.0f;
+        unsigned int weatherChanges = 0;
 
         {
             ExclusiveLock guard(&cacheLock);
 
             ModifierCache::iterator it =
                 cache.find(stats);
+            if (it != cache.end())
+                previousHealRate = it->second.healRate;
 
             bool configuredStatsNeutral = true;
             bool configuredStatsChanged = false;
+            for (size_t i = 0; i < weatherProtectionFieldCount; ++i)
+            {
+                configuredStatsNeutral = configuredStatsNeutral && result.weatherDeltas[i] == 0.0f;
+                const float previous = it != cache.end() ? it->second.weatherDeltas[i] : 0.0f;
+                if (previous != result.weatherDeltas[i])
+                    weatherChanges |= 1u << i;
+            }
+            configuredStatsChanged = weatherChanges != 0;
             for (size_t i = 0; i < configuredStatCount; ++i)
             {
                 configuredStatsNeutral = configuredStatsNeutral && result.configured[i] == 1.0f;
@@ -488,7 +677,8 @@ namespace
                     (it != cache.end() && it->second.flatBonus[stat] != result.flatBonus[stat]);
             }
 
-            if (configuredStatsNeutral && result.strengthAdd == 0.0f &&
+            if (configuredStatsNeutral && result.criticalEquipmentChance == 0.0f && result.darknessReduction == 0.0f && result.indoorAccessorySpeed == 1.0f &&
+                result.hungerRate == 1.0f && result.healRate == 1.0f && result.strengthAdd == 0.0f &&
                 result.dexterityAdd == 0.0f && result.strength == 1.0f &&
                 result.stealth == 1.0f && result.assassination == 1.0f && result.dexterity == 1.0f && result.dodge == 1.0f && result.meleeAttack == 1.0f && result.meleeDefence == 1.0f && result.lockpicking == 1.0f && result.science == 1.0f && result.labouring == 1.0f)
             {
@@ -501,6 +691,11 @@ namespace
             else
             {
                 if (configuredStatsChanged || it == cache.end() ||
+                    it->second.indoorAccessorySpeed != result.indoorAccessorySpeed ||
+                    it->second.hungerRate != result.hungerRate ||
+                    it->second.healRate != result.healRate ||
+                    it->second.darknessReduction != result.darknessReduction ||
+                    it->second.criticalEquipmentChance != result.criticalEquipmentChance ||
                     it->second.strengthAdd != result.strengthAdd ||
                     it->second.dexterityAdd != result.dexterityAdd ||
                     it->second.strength != result.strength ||
@@ -520,10 +715,33 @@ namespace
             }
         }
 
+        const bool player = character->isPlayerCharacter();
+        if (player && weatherChanges != 0)
+        {
+            char message[384];
+            sprintf_s(message, sizeof(message),
+                "[ESE] WEATHER_EQUIPMENT stats=%p character=\"%s\" source=%s acid=%+.4f"
+                " burning=%+.4f duststorms=%+.4f gas=%+.4f",
+                static_cast<const void*>(stats), character->displayName.c_str(), source,
+                result.weatherDeltas[0], result.weatherDeltas[1],
+                result.weatherDeltas[2], result.weatherDeltas[3]);
+            WriteLog(message);
+        }
+        if (previousHealRate != result.healRate ||
+            (player && (strcmp(source, "equipItem") == 0 || strcmp(source, "unequipItem") == 0)))
+        {
+            char message[512];
+            sprintf_s(message, sizeof(message),
+                "[ESE] HEAL_RATE_CACHE stats=%p character=\"%s\" source=%s before=%.6f mult=%.6f",
+                static_cast<const void*>(stats), character->displayName.c_str(),
+                source, previousHealRate, result.healRate);
+            WriteLog(message);
+        }
+
         if (!changed)
             return;
 
-        if (!character->isPlayerCharacter())
+        if (!player)
         {
             static volatile LONG npcEquipmentSamples = 0;
             if (AllowNpcEquipmentSample(npcEquipmentSamples))
@@ -584,7 +802,7 @@ namespace
             section->getItems();
         for (size_t i = 0; i < items.size(); ++i)
         {
-            AccumulateItem(items[i].item, seen, result);
+            AccumulateItem(items[i].item, seen, result, false, true);
         }
     }
 
@@ -638,7 +856,7 @@ namespace
 
             if (!inventory)
             {
-                EraseModifiers(stats);
+                StoreModifiers(stats, Modifiers(), character, source);
                 return;
             }
 
@@ -661,7 +879,7 @@ namespace
                 armourList.size() > 256 ||
                 (armourList.size() != 0 && !armourList.valid()))
             {
-                EraseModifiers(stats);
+                StoreModifiers(stats, Modifiers(), character, source);
                 WriteLog("[ESE] Invalid armour list. Modifiers cleared.");
                 return;
             }
@@ -733,6 +951,13 @@ namespace
             if (!IsValidMultiplier(result.meleeAttack))
                 result.meleeAttack = 1.0f;
 
+            if (!IsValidMultiplier(result.indoorAccessorySpeed))
+                result.indoorAccessorySpeed = 1.0f;
+            if (!_finite(result.hungerRate))
+                result.hungerRate = 1.0f;
+            if (!IsValidMultiplier(result.healRate))
+                result.healRate = 1.0f;
+
             StoreModifiers(
                 stats,
                 result,
@@ -794,40 +1019,421 @@ namespace
         return result;
     }
 
+    float CaptureIndoorAccessorySpeed(Character* character);
+    void RefreshAfterAccessoryChange(Character* character, const char* source, float previous);
+
     void EquipItem_Hook(
         Character* self, const std::string& section, Item* item)
     {
+        const float previous = CaptureIndoorAccessorySpeed(self);
         EquipItem_Original(self, section, item);
         if (InterlockedCompareExchange(&accessoryEquipmentEnabled, 0, 0) != 0)
-            RefreshModifiers(self, "equipItem");
+            RefreshAfterAccessoryChange(self, "equipItem", previous);
     }
 
     void UnequipItem_Hook(
         Character* self, const std::string& section, Item* item)
     {
+        const float previous = CaptureIndoorAccessorySpeed(self);
         UnequipItem_Original(self, section, item);
         if (InterlockedCompareExchange(&accessoryEquipmentEnabled, 0, 0) != 0)
-            RefreshModifiers(self, "unequipItem");
+            RefreshAfterAccessoryChange(self, "unequipItem", previous);
+    }
+
+    typedef void (*NotifyIndoorsFn)(Character*, const hand&);
+    NotifyIndoorsFn NotifyIndoors_Original = NULL;
+    typedef void (*IndoorCharacterUpdateFn)(Character*);
+    IndoorCharacterUpdateFn IndoorCharacterUpdate_Original = NULL;
+    __declspec(thread) Character* updatingIndoorCombatSpeed = NULL;
+
+    SRWLOCK indoorSpeedLock = SRWLOCK_INIT;
+    std::map<const CharStats*, float> indoorSpeedApplied;
+
+    bool HasAppliedIndoorSpeed(const CharStats* stats)
+    {
+        if (!stats)
+            return false;
+
+        SharedLock guard(&indoorSpeedLock);
+        return indoorSpeedApplied.find(stats) != indoorSpeedApplied.end();
+    }
+
+    float GetAppliedIndoorSpeed(const CharStats* stats)
+    {
+        SharedLock guard(&indoorSpeedLock);
+        const auto found = indoorSpeedApplied.find(stats);
+        return found != indoorSpeedApplied.end() ? found->second : 1.0f;
+    }
+
+    void SetAppliedIndoorSpeed(const CharStats* stats, bool applied, float multiplier = 1.0f)
+    {
+        if (!stats)
+            return;
+
+        ExclusiveLock guard(&indoorSpeedLock);
+        if (applied)
+            indoorSpeedApplied[stats] = multiplier;
+        else
+            indoorSpeedApplied.erase(stats);
+    }
+
+    bool CanUpdateIndoorCombatSpeed(const Character* character)
+    {
+        return character && character != updatingIndoorCombatSpeed && !inspecting && IsEnabled() &&
+            InterlockedCompareExchange(&indoorCombatSpeedEnabled, 0, 0) != 0;
+    }
+
+    class IndoorArmourSpeeds
+    {
+    public:
+        explicit IndoorArmourSpeeds(Character* character) : count(0)
+        {
+            Inventory* inventory = character->getInventory();
+            if (!inventory)
+                return;
+
+            const lektor<InventorySection*>& sections = inventory->getAllSections();
+            if (sections.size() > sections.capacity() ||
+                (sections.size() != 0 && !sections.valid()))
+                return;
+
+            // 装備一覧を先に取得する。元の再計算中に medical.armourList が組み直されても、
+            // 装着したばかりの防具を今回の計算に含められる。
+            for (uint32_t i = 0; i < sections.size(); ++i)
+            {
+                const InventorySection* section = sections[i];
+                if (!section || !section->isAnEquippedItemSection)
+                    continue;
+
+                const Ogre::vector<InventorySection::SectionItem>::type& items = section->getItems();
+                for (size_t j = 0; j < items.size(); ++j)
+                {
+                    Item* item = items[j].item;
+                    float indoors;
+                    if (!item || !item->isEquipped || !item->data || item->data->type != ARMOUR ||
+                        !ReadIndoorCombatSpeed(item->data, indoors))
+                        continue;
+
+                    Armour* armour = static_cast<Armour*>(item);
+                    const float outdoors = armour->combatSpeedMult;
+                    const float effective = outdoors * indoors;
+                    if (!IsValidMultiplier(outdoors) || !IsValidMultiplier(effective) ||
+                        effective == outdoors)
+                        continue;
+
+                    size_t k = 0;
+                    while (k < count && entries[k].armour != armour)
+                        ++k;
+                    if (k != count)
+                        continue;
+
+                    if (count == sizeof(entries) / sizeof(entries[0]))
+                    {
+                        count = 0;
+                        return;
+                    }
+
+                    Entry& entry = entries[count++];
+                    entry.armour = armour;
+                    entry.outdoors = outdoors;
+                    entry.indoors = effective;
+                    entry.multiplier = indoors;
+                }
+            }
+        }
+
+        bool empty() const { return count == 0; }
+        size_t size() const { return count; }
+
+        float multiplier() const
+        {
+            float effective = 1.0f;
+            for (size_t i = 0; i < count; ++i)
+                effective *= entries[i].multiplier;
+            return effective;
+        }
+
+        void recalculate(Character* character, bool indoors) const
+        {
+            // 防具単体の倍率だけを元の集計処理に渡す。他の防具やバックパックも通常どおり集計される。
+            RestoreOutdoorSpeeds restore(entries, indoors ? count : 0);
+            Recalculate_Original(character);
+        }
+
+    private:
+        struct Entry
+        {
+            Armour* armour;
+            float outdoors;
+            float indoors;
+            float multiplier;
+        };
+
+        class RestoreOutdoorSpeeds
+        {
+        public:
+            RestoreOutdoorSpeeds(const Entry* entries, size_t count) : entries(entries), count(count)
+            {
+                for (size_t i = 0; i < count; ++i)
+                    entries[i].armour->combatSpeedMult = entries[i].indoors;
+            }
+
+            ~RestoreOutdoorSpeeds()
+            {
+                for (size_t i = 0; i < count; ++i)
+                    entries[i].armour->combatSpeedMult = entries[i].outdoors;
+            }
+
+        private:
+            const Entry* entries;
+            size_t count;
+        };
+
+        Entry entries[64];
+        size_t count;
+    };
+
+    class IndoorEquipmentRecalculation
+    {
+    public:
+        explicit IndoorEquipmentRecalculation(Character* character)
+            : previous(updatingIndoorCombatSpeed)
+        {
+            updatingIndoorCombatSpeed = character;
+        }
+
+        ~IndoorEquipmentRecalculation()
+        {
+            updatingIndoorCombatSpeed = previous;
+        }
+
+    private:
+        Character* previous;
+    };
+
+    float GetIndoorWeaponSpeed(const CharStats* stats)
+    {
+        // 装備枠ではなく、現在の戦闘計算で使われている武器だけを読む。
+        const Item* weapon = stats ? stats->weapon.getItem() : NULL;
+        float multiplier;
+        if (weapon && weapon->data &&
+            (weapon->data->type == WEAPON || weapon->data->type == CROSSBOW) &&
+            ReadIndoorCombatSpeed(weapon->data, multiplier))
+            return multiplier;
+
+        return 1.0f;
+    }
+
+    float CaptureIndoorAccessorySpeed(Character* character)
+    {
+        if (CanUpdateIndoorCombatSpeed(character) && static_cast<bool>(character->isIndoors()))
+            return GetModifiers(character->getStats()).indoorAccessorySpeed;
+
+        return 1.0f;
+    }
+
+    float ApplyIndoorSpeedFactor(float& equipmentSpeed, float factor)
+    {
+        if (factor != 1.0f)
+        {
+            const float adjusted = equipmentSpeed * factor;
+            if (IsValidMultiplier(adjusted))
+            {
+                equipmentSpeed = adjusted;
+                return factor;
+            }
+        }
+
+        return 1.0f;
+    }
+
+    bool RefreshIndoorWeaponWeightSpeed(CharStats* stats);
+
+    void LogIndoorCombatSpeed(CharStats* stats, const char* route, bool indoors,
+        size_t armourCount, float weaponFactor, float accessoryFactor, float gearBefore,
+        float weightBefore, bool weightRefreshed)
+    {
+        if (!stats || !stats->me || !stats->me->isPlayerCharacter())
+            return;
+
+        const Item* const weapon = stats->weapon.getItem();
+        const GameData* const data = weapon ? weapon->data : NULL;
+        bool weaponConfigured = false;
+        float weaponSetting = 1.0f;
+        if (data)
+        {
+            const auto found = data->fdata.find(indoorCombatSpeedKey);
+            if (found != data->fdata.end())
+            {
+                weaponConfigured = true;
+                weaponSetting = found->second;
+            }
+        }
+
+        char message[640];
+        _snprintf_s(message, sizeof(message), _TRUNCATE,
+            "[ESE] INDOOR_COMBAT_SPEED route=%s stats=%p indoors=%d armour=%u weaponFactor=%.6f"
+            " accessoryFactor=%.6f gearBefore=%.6f gearUsed=%.6f attackSpeed=%.6f blockSpeed=%.6f"
+            " weightBefore=%.6f weightUsed=%.6f weightRefreshed=%d"
+            " weaponConfigured=%d weaponSetting=%.6f weaponId=\"%s\"",
+            route, static_cast<void*>(stats), indoors ? 1 : 0,
+            static_cast<unsigned int>(armourCount), weaponFactor, accessoryFactor, gearBefore,
+            stats->combatSpeedMultiplier, stats->attackSpeed, stats->blockSpeed,
+            weightBefore, stats->weaponWeightSpeedMult, weightRefreshed ? 1 : 0,
+            weaponConfigured ? 1 : 0, weaponSetting, data ? data->stringID.c_str() : "");
+        WriteLog(message);
+    }
+
+    void RecalculateIndoorEquipment(Character* character, const IndoorArmourSpeeds& armour,
+        bool indoors, bool forceSpeedRefresh, const char* route, float before)
+    {
+        IndoorEquipmentRecalculation recalculating(character);
+        armour.recalculate(character, indoors);
+        RefreshModifiers(character, "recalculateTotalEquipmentSkillBonus");
+
+        CharStats* const stats = character->getStats();
+        if (!stats)
+            return;
+
+        // 元の装備集計が書いた倍率に、武器・小物・義肢の屋内倍率を一度だけ掛ける。
+        float weaponFactor = 1.0f;
+        float accessoryFactor = 1.0f;
+        if (indoors)
+        {
+            weaponFactor = ApplyIndoorSpeedFactor(stats->combatSpeedMultiplier, GetIndoorWeaponSpeed(stats));
+            accessoryFactor = ApplyIndoorSpeedFactor(stats->combatSpeedMultiplier,
+                GetModifiers(stats).indoorAccessorySpeed);
+        }
+
+        const bool adjusted = weaponFactor != 1.0f || accessoryFactor != 1.0f;
+        const float indoorFactor = armour.multiplier() * weaponFactor * accessoryFactor;
+        SetAppliedIndoorSpeed(stats, indoors && (!armour.empty() || adjusted),
+            IsValidMultiplier(indoorFactor) ? indoorFactor : 1.0f);
+        const bool gearChanged = before != stats->combatSpeedMultiplier;
+        const float weightBefore = stats->weaponWeightSpeedMult;
+        bool weightRefreshed = false;
+        if (forceSpeedRefresh || adjusted || gearChanged)
+        {
+            // 装備倍率を書き替えた直後に、攻撃・防御速度が読む重量込みの倍率も更新する。
+            weightRefreshed = RefreshIndoorWeaponWeightSpeed(stats);
+            stats->_recalculateStats();
+        }
+
+        if (forceSpeedRefresh || ((!armour.empty() || adjusted) && gearChanged))
+        {
+            LogIndoorCombatSpeed(stats, route, indoors, armour.size(), weaponFactor, accessoryFactor,
+                before, weightBefore, weightRefreshed);
+        }
+    }
+
+    void RefreshAfterAccessoryChange(Character* character, const char* source, float previous)
+    {
+        RefreshModifiers(character, source);
+
+        if (!CanUpdateIndoorCombatSpeed(character) || !static_cast<bool>(character->isIndoors()))
+            return;
+
+        const CharStats* const stats = character->getStats();
+        if (stats && GetModifiers(stats).indoorAccessorySpeed != previous)
+        {
+            const IndoorArmourSpeeds armour(character);
+            RecalculateIndoorEquipment(character, armour, true, true, source,
+                stats->combatSpeedMultiplier);
+        }
+    }
+
+    // 出口の通知を受け取れなかった場合も、屋内補正済みのキャラクターだけ通常倍率に戻す。
+    void RestoreOutdoorCombatSpeed(Character* character, const char* route)
+    {
+        if (!CanUpdateIndoorCombatSpeed(character))
+            return;
+
+        const CharStats* const stats = character->getStats();
+        if (HasAppliedIndoorSpeed(stats) && !static_cast<bool>(character->isIndoors()))
+        {
+            const IndoorArmourSpeeds armour(character);
+            RecalculateIndoorEquipment(character, armour, false, true, route,
+                stats->combatSpeedMultiplier);
+        }
+    }
+
+    void IndoorCharacterUpdate_Hook(Character* self)
+    {
+        IndoorCharacterUpdate_Original(self);
+        RestoreOutdoorCombatSpeed(self, "exitUpdate");
     }
 
     // 装備の再計算に合わせてESE補正を集計し直すフック。
     void Recalculate_Hook(Character* self)
     {
-        Recalculate_Original(self);
+        if (CanUpdateIndoorCombatSpeed(self))
+        {
+            const bool indoors = static_cast<bool>(self->isIndoors());
+            const CharStats* const stats = self->getStats();
+            const bool restoring = !indoors && HasAppliedIndoorSpeed(stats);
+            if (indoors || restoring)
+            {
+                const IndoorArmourSpeeds armour(self);
+                const float before = stats ? stats->combatSpeedMultiplier : 1.0f;
+                RecalculateIndoorEquipment(self, armour, indoors, restoring, "equipment", before);
+                return;
+            }
+        }
 
-        RefreshModifiers(
-            self,
-            "recalculateTotalEquipmentSkillBonus"
-        );
+        Recalculate_Original(self);
+        RefreshModifiers(self, "recalculateTotalEquipmentSkillBonus");
+    }
+
+    void NotifyIndoors_Hook(Character* self, const hand& building)
+    {
+        if (!CanUpdateIndoorCombatSpeed(self))
+        {
+            NotifyIndoors_Original(self, building);
+            return;
+        }
+
+        const bool wasIndoors = static_cast<bool>(self->isIndoors());
+        const CharStats* const previousStats = self->getStats();
+        const float previousWeaponFactor = GetIndoorWeaponSpeed(previousStats);
+        const float previousAccessoryFactor = GetModifiers(previousStats).indoorAccessorySpeed;
+        const float before = previousStats ? previousStats->combatSpeedMultiplier : 1.0f;
+        NotifyIndoors_Original(self, building);
+        const bool indoors = static_cast<bool>(self->isIndoors());
+        if (!indoors)
+        {
+            RestoreOutdoorCombatSpeed(self, "transition");
+            return;
+        }
+
+        if (wasIndoors)
+            return;
+
+        const IndoorArmourSpeeds armour(self);
+        const CharStats* const stats = self->getStats();
+        if (!armour.empty() || previousWeaponFactor != 1.0f || previousAccessoryFactor != 1.0f ||
+            GetIndoorWeaponSpeed(stats) != 1.0f || GetModifiers(stats).indoorAccessorySpeed != 1.0f)
+        {
+            RecalculateIndoorEquipment(self, armour, indoors, true, "transition", before);
+        }
     }
 
     // 武器の持ち替えに合わせてESE補正を集計し直すフック。
-    void SetWeapon_Hook(
-        CharStats* self,
-        Weapon* weapon
-    )
+    void SetWeapon_Hook(CharStats* self, Weapon* weapon)
     {
+        Character* const character = self ? self->me : NULL;
+        const bool indoors = CanUpdateIndoorCombatSpeed(character) &&
+            static_cast<bool>(character->isIndoors());
+        const float previousWeaponFactor = indoors ? GetIndoorWeaponSpeed(self) : 1.0f;
+        const float before = indoors ? self->combatSpeedMultiplier : 1.0f;
+
         SetWeapon_Original(self, weapon);
+
+        if (indoors && (previousWeaponFactor != 1.0f || GetIndoorWeaponSpeed(self) != 1.0f))
+        {
+            const IndoorArmourSpeeds armour(character);
+            RecalculateIndoorEquipment(character, armour, true, true, "weapon", before);
+            return;
+        }
 
         if (self)
             RefreshModifiers(self->me, "setWeapon");
@@ -836,9 +1442,673 @@ namespace
     // 破棄されるキャラクターの補正キャッシュを消す。
     void StatsDestructor_Hook(CharStats* self)
     {
+        SetAppliedIndoorSpeed(self, false);
         EraseModifiers(self);
 
         StatsDestructor_Original(self);
+    }
+
+    typedef float (*WeatherProtectionFn)(const CharStats*, WeatherAffecting);
+    typedef void (*WeatherUpdateFn)(Character*, float);
+    WeatherProtectionFn WeatherProtection_Original = NULL;
+    WeatherUpdateFn WeatherUpdate_Original = NULL;
+
+    struct WeatherUpdateSample
+    {
+        const CharStats* stats;
+        WeatherAffecting weather;
+        unsigned int reads;
+        unsigned int armourReads;
+        float native;
+        float used;
+    };
+
+    // WA_NONE は天候更新全体を追う。被害処理では対象の天候の読み出しだけを数える。
+    __declspec(thread) WeatherUpdateSample* activeWeatherSample = NULL;
+    struct ScopedWeatherSample
+    {
+        WeatherUpdateSample* previous;
+
+        ScopedWeatherSample(WeatherUpdateSample& sample) : previous(activeWeatherSample)
+        {
+            activeWeatherSample = &sample;
+        }
+
+        ~ScopedWeatherSample()
+        {
+            activeWeatherSample = previous;
+        }
+    };
+
+    size_t WeatherFieldIndex(WeatherAffecting weather)
+    {
+        for (size_t field = 0; field < weatherProtectionFieldCount; ++field)
+        {
+            if (weatherProtectionFields[field].weather == weather)
+                return field;
+        }
+        return weatherProtectionFieldCount;
+    }
+
+    float GetWeatherEquipmentDelta(const CharStats* stats, size_t field)
+    {
+        SharedLock guard(&cacheLock);
+        const ModifierCache::const_iterator found = cache.find(stats);
+        return found != cache.end() ? found->second.weatherDeltas[field] : 0.0f;
+    }
+
+    float ApplyWeatherEquipmentDelta(float native, float delta)
+    {
+        if (delta == 0.0f || !_finite(native))
+            return native;
+
+        const float combined = native + delta;
+        return _finite(combined) ? (std::max)(0.0f, combined) : native;
+    }
+
+    bool nativeBurningTotal = false;
+    bool nativeGasTotal = false;
+
+    bool UsesNativeWeatherTotal(WeatherAffecting weather)
+    {
+        return weather == WA_ACID || (weather == WA_BURNING && nativeBurningTotal) ||
+            (weather == WA_GAS && nativeGasTotal);
+    }
+
+    struct ScopedWeatherProtection;
+    __declspec(thread) ScopedWeatherProtection* activeWeatherProtection = NULL;
+
+    struct ScopedWeatherProtection
+    {
+        struct Entry
+        {
+            float native;
+            float used;
+            bool existed;
+            bool written;
+        };
+
+        CharStats* stats;
+        ScopedWeatherProtection* previous;
+        Entry entries[weatherProtectionFieldCount];
+
+        static const ScopedWeatherProtection* Find(const CharStats* owner)
+        {
+            for (const ScopedWeatherProtection* scope = activeWeatherProtection;
+                 scope; scope = scope->previous)
+            {
+                if (scope->stats == owner)
+                    return scope;
+            }
+            return NULL;
+        }
+
+        ScopedWeatherProtection(CharStats* owner)
+            : stats(NULL), previous(activeWeatherProtection)
+        {
+            if (!owner || inspecting || !IsEnabled() || Find(owner))
+                return;
+
+            const Modifiers modifiers = GetModifiers(owner);
+            stats = owner;
+            for (size_t field = 0; field < weatherProtectionFieldCount; ++field)
+                entries[field].written = false;
+
+            try
+            {
+                for (size_t field = 0; field < weatherProtectionFieldCount; ++field)
+                {
+                    const float delta = modifiers.weatherDeltas[field];
+                    if (delta == 0.0f || UsesNativeWeatherTotal(weatherProtectionFields[field].weather))
+                        continue;
+
+                    const WeatherAffecting weather = weatherProtectionFields[field].weather;
+                    auto found = owner->_weatherProtections.find(weather);
+                    Entry& entry = entries[field];
+                    entry.existed = found != owner->_weatherProtections.end();
+                    entry.native = entry.existed ? found->second :
+                        WeatherProtection_Original(owner, weather);
+                    entry.used = ApplyWeatherEquipmentDelta(entry.native, delta);
+                    if (!_finite(entry.used) || entry.used == entry.native)
+                        continue;
+
+                    // 被害判定と表示が読むバニラの合計値に、ESE 差分を一度だけ加える。
+                    owner->_weatherProtections[weather] = entry.used;
+                    entry.written = true;
+                }
+                activeWeatherProtection = this;
+            }
+            catch (...)
+            {
+                Restore();
+                stats = NULL;
+            }
+        }
+
+        void Restore()
+        {
+            for (size_t field = 0; field < weatherProtectionFieldCount; ++field)
+            {
+                const Entry& entry = entries[field];
+                if (!entry.written)
+                    continue;
+
+                const WeatherAffecting weather = weatherProtectionFields[field].weather;
+                auto found = stats->_weatherProtections.find(weather);
+                // 内側で装備が再計算された場合は、ゲームが書いた値を優先する。
+                if (found == stats->_weatherProtections.end() || found->second != entry.used)
+                    continue;
+                if (entry.existed)
+                    found->second = entry.native;
+                else
+                    stats->_weatherProtections.erase(found);
+            }
+        }
+
+        ~ScopedWeatherProtection()
+        {
+            if (stats)
+            {
+                Restore();
+                activeWeatherProtection = previous;
+            }
+        }
+    };
+
+    float WeatherProtection_Hook(const CharStats* self, WeatherAffecting weather)
+    {
+        const float native = WeatherProtection_Original(self, weather);
+        const size_t field = WeatherFieldIndex(weather);
+        if (UsesNativeWeatherTotal(weather) || field == weatherProtectionFieldCount ||
+            !self || !IsEnabled() || inspecting)
+            return native;
+
+        const ScopedWeatherProtection* const scope = ScopedWeatherProtection::Find(self);
+        float used = native;
+        const auto raw = self->_weatherProtections.find(weather);
+        if (scope)
+        {
+            // すでに合算した値を返す。100% を超える値も HUD に渡す。
+            if (scope->entries[field].written && raw != self->_weatherProtections.end() &&
+                raw->second == scope->entries[field].used)
+                used = raw->second;
+        }
+        else
+        {
+            const float delta = GetWeatherEquipmentDelta(self, field);
+            const float baseline = raw != self->_weatherProtections.end() ? raw->second : native;
+            used = delta == 0.0f ? native : ApplyWeatherEquipmentDelta(baseline, delta);
+        }
+
+        WeatherUpdateSample* const sample = activeWeatherSample;
+        if (sample && sample->stats == self && (sample->weather == WA_NONE || sample->weather == weather))
+        {
+            ++sample->reads;
+            sample->native = native;
+            sample->used = used;
+        }
+        return used;
+    }
+
+    typedef void (*WeatherMedicalGuiFn)(MedicalSystem*, DatapanelGUI*);
+    WeatherMedicalGuiFn WeatherMedicalGui_Original = NULL;
+
+    void WeatherMedicalGui_Hook(MedicalSystem* self, DatapanelGUI* panel)
+    {
+        ScopedWeatherProtection protection(self ? self->stats : NULL);
+        WeatherMedicalGui_Original(self, panel);
+    }
+
+    void WeatherUpdate_Hook(Character* self, float dt)
+    {
+        CharStats* const stats = self ? self->getStats() : NULL;
+        ScopedWeatherProtection protection(stats);
+        if (!stats || !IsEnabled() || !self->isPlayerCharacter())
+        {
+            WeatherUpdate_Original(self, dt);
+            return;
+        }
+        const WeatherAffecting before = self->medical.currentWeatherAffect;
+        WeatherUpdateSample sample = {stats, WA_NONE, 0, 0, 0.0f, 0.0f};
+        {
+            ScopedWeatherSample scope(sample);
+            WeatherUpdate_Original(self, dt);
+        }
+
+        const WeatherAffecting after = self->medical.currentWeatherAffect;
+        const WeatherAffecting weather = after != WA_NONE ? after : before;
+        const size_t field = WeatherFieldIndex(weather);
+        if (!stats || field == weatherProtectionFieldCount)
+            return;
+
+        static __declspec(thread) DWORD last[weatherProtectionFieldCount][2] = {};
+        const float delta = GetWeatherEquipmentDelta(stats, field);
+        DWORD& tick = last[field][delta != 0.0f ? 1 : 0];
+        const DWORD now = GetTickCount();
+        if (!tick || now - tick >= 1500)
+        {
+            tick = now;
+            char message[320];
+            sprintf_s(message, sizeof(message),
+                "[ESE] WEATHER_TICK stats=%p weather=%d protectionReads=%u"
+                " delta=%+.6f effectBefore=%d effectAfter=%d strength=%.6f",
+                static_cast<const void*>(stats), static_cast<int>(weather), sample.reads, delta,
+                static_cast<int>(before), static_cast<int>(after), self->medical.currentWeatherAffectStrength);
+            WriteLog(message);
+        }
+    }
+
+    typedef float (*ArmourWeatherProtectionFn)(Armour*, WeatherAffecting);
+    ArmourWeatherProtectionFn ArmourWeatherProtection_Original = NULL;
+
+    float ArmourWeatherProtection_Hook(Armour* self, WeatherAffecting weather)
+    {
+        const float native = ArmourWeatherProtection_Original(self, weather);
+        WeatherUpdateSample* const sample = activeWeatherSample;
+        if (sample && sample->weather == weather)
+            ++sample->armourReads;
+        return native;
+    }
+
+    typedef bool (*WeatherExposureFn)(MedicalSystem*, float);
+    WeatherExposureFn WeatherAcidRain_Original = NULL;
+    WeatherExposureFn WeatherBurning_Original = NULL;
+    WeatherExposureFn WeatherDuststorm_Original = NULL;
+    WeatherExposureFn WeatherGas_Original = NULL;
+
+    double SumWeatherFlesh(const MedicalSystem* medical)
+    {
+        const lektor<MedicalSystem::HealthPartStatus*>& parts = medical->anatomy;
+        if (!parts.valid() || parts.size() > parts.capacity() || parts.size() > 256)
+            return 0.0;
+
+        double total = 0.0;
+        for (uint32_t i = 0; i < parts.size(); ++i)
+        {
+            const MedicalSystem::HealthPartStatus* part = parts[i];
+            if (part && _finite(part->flesh))
+                total += part->flesh;
+        }
+        return total;
+    }
+
+    bool TraceWeatherExposure(MedicalSystem* medical, float incoming, WeatherAffecting weather,
+                               WeatherExposureFn original)
+    {
+        if (!medical || !medical->stats || !medical->me || !IsEnabled() || inspecting)
+            return original(medical, incoming);
+
+        CharStats* const stats = medical->stats;
+        ScopedWeatherProtection protection(stats);
+        if (!medical->me->isPlayerCharacter())
+            return original(medical, incoming);
+
+        const size_t field = WeatherFieldIndex(weather);
+        const float delta = GetWeatherEquipmentDelta(stats, field);
+        static __declspec(thread) DWORD last[weatherProtectionFieldCount][2] = {};
+        DWORD& tick = last[field][delta != 0.0f ? 1 : 0];
+        const DWORD now = GetTickCount();
+        if (tick && now - tick < 1000)
+            return original(medical, incoming);
+
+        tick = now;
+        const ScopedWeatherProtection* const scope = ScopedWeatherProtection::Find(stats);
+        const auto raw = stats->_weatherProtections.find(weather);
+        const float mapUsed = raw != stats->_weatherProtections.end() ? raw->second :
+            WeatherProtection_Original(stats, weather);
+        const float mapBefore = scope && scope->entries[field].written ?
+            scope->entries[field].native : mapUsed;
+        const WeatherAffecting effectBefore = medical->currentWeatherAffect;
+        WeatherUpdateSample sample = {stats, weather, 0, 0, 0.0f, 0.0f};
+        const double fleshBefore = SumWeatherFlesh(medical);
+        bool result;
+        {
+            ScopedWeatherSample scope(sample);
+            result = original(medical, incoming);
+        }
+        const double fleshLoss = fleshBefore - SumWeatherFlesh(medical);
+
+        char message[512];
+        sprintf_s(message, sizeof(message),
+            "[ESE] WEATHER_EXPOSURE stats=%p weather=%d incoming=%.8f mapBefore=%.6f"
+            " mapUsed=%.6f delta=%+.6f protectionReads=%u armourReads=%u fleshLoss=%.8f"
+            " effectBefore=%d effectAfter=%d result=%d",
+            static_cast<const void*>(stats), static_cast<int>(weather), incoming, mapBefore,
+            mapUsed, delta, sample.reads, sample.armourReads, fleshLoss, static_cast<int>(effectBefore),
+            static_cast<int>(medical->currentWeatherAffect), result ? 1 : 0);
+        WriteLog(message);
+        return result;
+    }
+
+    struct NativeWeatherSample
+    {
+        const MedicalSystem* medical;
+        WeatherAffecting weather;
+        bool combined;
+        float before;
+        float diff;
+        float used;
+    };
+
+    __declspec(thread) NativeWeatherSample* activeNativeWeatherSample = NULL;
+
+    struct ScopedNativeWeatherSample
+    {
+        NativeWeatherSample* previous;
+
+        ScopedNativeWeatherSample(NativeWeatherSample& sample) : previous(activeNativeWeatherSample)
+        {
+            activeNativeWeatherSample = &sample;
+        }
+
+        ~ScopedNativeWeatherSample()
+        {
+            activeNativeWeatherSample = previous;
+        }
+    };
+
+    float CombineNativeWeatherProtection(const MedicalSystem* medical, float nativeTotal,
+                                         WeatherAffecting weather)
+    {
+        if (!medical || !medical->stats || !IsEnabled() || inspecting)
+            return nativeTotal;
+
+        const size_t field = WeatherFieldIndex(weather);
+        const float delta = GetWeatherEquipmentDelta(medical->stats, field);
+        const float used = ApplyWeatherEquipmentDelta(nativeTotal, delta);
+        NativeWeatherSample* const sample = activeNativeWeatherSample;
+        if (sample && sample->medical == medical && sample->weather == weather)
+        {
+            sample->combined = true;
+            sample->before = nativeTotal;
+            sample->diff = delta;
+            sample->used = used;
+        }
+        return used;
+    }
+
+    float CombineAcidRainProtection(const MedicalSystem* medical, float nativeTotal)
+    {
+        return CombineNativeWeatherProtection(medical, nativeTotal, WA_ACID);
+    }
+
+    float CombineBurningProtection(const MedicalSystem* medical, float nativeTotal)
+    {
+        return CombineNativeWeatherProtection(medical, nativeTotal, WA_BURNING);
+    }
+
+    float CombineGasProtection(const MedicalSystem* medical, float nativeTotal)
+    {
+        return CombineNativeWeatherProtection(medical, nativeTotal, WA_GAS);
+    }
+
+    double SumWeatherStun(const MedicalSystem* medical)
+    {
+        const lektor<MedicalSystem::HealthPartStatus*>& parts = medical->anatomy;
+        if (!parts.valid() || parts.size() > parts.capacity() || parts.size() > 256)
+            return 0.0;
+
+        double total = 0.0;
+        for (uint32_t i = 0; i < parts.size(); ++i)
+        {
+            const MedicalSystem::HealthPartStatus* part = parts[i];
+            if (part && _finite(part->fleshStun))
+                total += part->fleshStun;
+        }
+        return total;
+    }
+
+    bool TraceNativeWeather(MedicalSystem* self, float incoming, WeatherAffecting weather,
+                            const char* label, WeatherExposureFn original)
+    {
+        if (!self || !self->stats || !self->me || !IsEnabled() || inspecting ||
+            !self->me->isPlayerCharacter())
+            return original(self, incoming);
+
+        const CharStats* const stats = self->stats;
+        const bool equipped = GetWeatherEquipmentDelta(stats, WeatherFieldIndex(weather)) != 0.0f;
+        static __declspec(thread) DWORD last[weatherProtectionFieldCount][2] = {};
+        DWORD& tick = last[WeatherFieldIndex(weather)][equipped ? 1 : 0];
+        const DWORD now = GetTickCount();
+        if (tick && now - tick < 1000)
+            return original(self, incoming);
+
+        tick = now;
+        NativeWeatherSample sample = {self, weather, false, 0.0f, 0.0f, 0.0f};
+        ScopedNativeWeatherSample scope(sample);
+        const double before = SumWeatherFlesh(self);
+        const double stunBefore = SumWeatherStun(self);
+        const bool result = original(self, incoming);
+        const double fleshLoss = before - SumWeatherFlesh(self);
+        const double stunGain = SumWeatherStun(self) - stunBefore;
+
+        char message[384];
+        sprintf_s(message, sizeof(message),
+            "[ESE] %s stats=%p incoming=%.8f combined=%d native=%.6f"
+            " delta=%+.6f used=%.6f fleshLoss=%.8f stunGain=%.8f result=%d",
+            label, static_cast<const void*>(stats), incoming, sample.combined ? 1 : 0, sample.before,
+            sample.diff, sample.used, fleshLoss, stunGain, result ? 1 : 0);
+        WriteLog(message);
+        return result;
+    }
+
+    bool WeatherAcidRain_Hook(MedicalSystem* self, float incoming)
+    {
+        return TraceNativeWeather(self, incoming, WA_ACID, "ACID_RAIN_NATIVE", WeatherAcidRain_Original);
+    }
+
+    bool WeatherBurning_Hook(MedicalSystem* self, float incoming)
+    {
+        if (nativeBurningTotal)
+            return TraceNativeWeather(self, incoming, WA_BURNING, "BURNING_NATIVE", WeatherBurning_Original);
+        return TraceWeatherExposure(self, incoming, WA_BURNING, WeatherBurning_Original);
+    }
+
+    bool WeatherDuststorm_Hook(MedicalSystem* self, float incoming)
+    {
+        return TraceWeatherExposure(self, incoming, WA_DUSTSTORM, WeatherDuststorm_Original);
+    }
+
+    bool WeatherGas_Hook(MedicalSystem* self, float incoming)
+    {
+        if (nativeGasTotal)
+            return TraceNativeWeather(self, incoming, WA_GAS, "GAS_NATIVE", WeatherGas_Original);
+        return TraceWeatherExposure(self, incoming, WA_GAS, WeatherGas_Original);
+    }
+
+    typedef float (*HungerRateFn)(CharStats*);
+    HungerRateFn HungerRate_Original = NULL;
+
+    float HungerRate_Hook(CharStats* self)
+    {
+        const float native = HungerRate_Original(self);
+        if (!self || !IsEnabled() || inspecting)
+            return native;
+
+        const float multiplier = GetModifiers(self).hungerRate;
+        const float adjusted = native * multiplier;
+        const float used = _finite(native) && native > 0.0f && _finite(adjusted) ? adjusted : native;
+
+        // 比較時に装備を外したあとの空腹値も追えるように、補正ありと補正なしを別々に間引く。
+        if (self->me && self->medical && self->me->isPlayerCharacter())
+        {
+            static __declspec(thread) DWORD lastSample[2] = {};
+            const bool modified = multiplier != 1.0f;
+            DWORD& last = lastSample[modified ? 1 : 0];
+            const DWORD now = GetTickCount();
+            if (!last || now - last >= 1500)
+            {
+                last = now;
+                const ULONG_PTR image = reinterpret_cast<ULONG_PTR>(GetModuleHandleW(NULL));
+                const ULONG_PTR caller = reinterpret_cast<ULONG_PTR>(_ReturnAddress());
+                char message[320];
+                sprintf_s(message, sizeof(message),
+                    "[ESE] HUNGER_RATE stats=%p native=%.6f mult=%.6f used=%.6f"
+                    " hunger=%.6f fed=%.6f callerRva=0x%IX",
+                    static_cast<void*>(self), native, multiplier, used, self->medical->hunger,
+                    self->medical->fed, static_cast<size_t>(caller >= image ? caller - image : 0));
+                WriteLog(message);
+            }
+        }
+
+        return used;
+    }
+
+    // 空腹ゲージの描画に回復中の判定を渡す。食事による回復量は読み取り専用。
+    float HungerGaugeRecoveryInput(MedicalSystem* medical)
+    {
+        const float fed = medical->fed;
+        if (fed > 0.0f || !IsEnabled() || inspecting || !HungerRate_Original)
+            return fed;
+
+        CharStats* const stats = medical->stats;
+        if (!stats || !stats->me || stats->medical != medical)
+            return fed;
+
+        const float mult = GetModifiers(stats).hungerRate;
+        if (!(mult < 0.0f))
+            return fed;
+
+        const float native = HungerRate_Original(stats);
+        const float used = native * mult;
+        if (!_finite(native) || native <= 0.0f || !_finite(used) || used >= 0.0f)
+            return fed;
+
+        static volatile LONG samples = 0;
+        if (InterlockedCompareExchange(&samples, 0, 0) < 16 &&
+            InterlockedIncrement(&samples) <= 16)
+        {
+            char message[256];
+            sprintf_s(message, sizeof(message),
+                "[ESE] HUNGER_GAUGE stats=%p hunger=%.6f fed=%.6f rate=%.6f recovery=1",
+                static_cast<void*>(stats), medical->hunger, fed, used);
+            WriteLog(message);
+        }
+        return 1.0f;
+    }
+
+    bool InstallHungerGaugeRecovery()
+    {
+        BYTE* const image = reinterpret_cast<BYTE*>(GetModuleHandleW(NULL));
+        if (!image)
+            return false;
+
+        // 空腹ゲージ専用の fed 読み取りだけを置き換える。後続の比較と分岐はそのまま使う。
+        BYTE* const site = image + 0x88B440;
+        const BYTE expected[] = { 0xF3,0x0F,0x10,0x46,0x64,0x0F,0x2F,0xC7,0x76,0x25 };
+        if (memcmp(site, expected, sizeof(expected)) != 0)
+            return false;
+
+        // RSI の MedicalSystem を RCX に渡して描画用の値を XMM0 へ返す。
+        // 呼び出し先へ直接ジャンプし、戻り先は元の COMISS とする。
+        BYTE relayCode[17] = { 0x48,0x8B,0xCE,0xFF,0x25,0,0,0,0 };
+        const ULONG_PTR target = reinterpret_cast<ULONG_PTR>(&HungerGaugeRecoveryInput);
+        memcpy(relayCode + 9, &target, sizeof(target));
+
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        const ULONG_PTR step = info.dwAllocationGranularity;
+        const ULONG_PTR aligned = reinterpret_cast<ULONG_PTR>(site) & ~(step - 1);
+        BYTE* relay = NULL;
+        for (ULONG_PTR offset = step; offset <= 0x40000000; offset += step)
+        {
+            relay = static_cast<BYTE*>(VirtualAlloc(reinterpret_cast<void*>(aligned + offset),
+                sizeof(relayCode), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (relay)
+                break;
+        }
+        if (!relay)
+            return false;
+
+        memcpy(relay, relayCode, sizeof(relayCode));
+        DWORD protection;
+        const bool ready =
+            VirtualProtect(relay, sizeof(relayCode), PAGE_EXECUTE_READ, &protection) &&
+            FlushInstructionCache(GetCurrentProcess(), relay, sizeof(relayCode));
+        BYTE call[5] = { 0xE8,0,0,0,0 };
+        if (!ready || !VirtualProtect(site, sizeof(call), PAGE_EXECUTE_READWRITE, &protection))
+        {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            return false;
+        }
+
+        const LONG displacement = static_cast<LONG>(
+            reinterpret_cast<LONG_PTR>(relay) - reinterpret_cast<LONG_PTR>(site + sizeof(call)));
+        memcpy(call + 1, &displacement, sizeof(displacement));
+        memcpy(site, call, sizeof(call));
+        const BOOL flushed = FlushInstructionCache(GetCurrentProcess(), site, sizeof(call));
+        if (!flushed)
+        {
+            memcpy(site, expected, sizeof(call));
+            FlushInstructionCache(GetCurrentProcess(), site, sizeof(call));
+            VirtualFree(relay, 0, MEM_RELEASE);
+        }
+        DWORD ignored;
+        VirtualProtect(site, sizeof(call), protection, &ignored);
+        return flushed != FALSE;
+    }
+
+    typedef void (*BloodMedicalUpdateFn)(MedicalSystem*, float);
+    BloodMedicalUpdateFn bloodMedicalUpdateOriginal = NULL;
+    float bloodRecoveryTraumaThreshold = 0.0f;
+
+    float ScaleBloodRecovery(float before, float after, float maximum, float multiplier)
+    {
+        if (!_finite(before) || !_finite(after) || !_finite(maximum) ||
+            !IsValidMultiplier(multiplier) || multiplier == 1.0f ||
+            after <= before || before >= maximum)
+            return after;
+
+        const double adjusted = before +
+            (static_cast<double>(after) - before) * multiplier;
+        return static_cast<float>((std::min)(static_cast<double>(maximum), adjusted));
+    }
+
+    void BloodMedicalUpdate_Hook(MedicalSystem* medical, float frameTime)
+    {
+        if (!medical || !medical->stats || !IsEnabled() || inspecting)
+        {
+            bloodMedicalUpdateOriginal(medical, frameTime);
+            return;
+        }
+
+        const CharStats* const stats = medical->stats;
+        const float multiplier = GetModifiers(stats).healRate;
+        if (multiplier == 1.0f)
+        {
+            bloodMedicalUpdateOriginal(medical, frameTime);
+            return;
+        }
+
+        const float before = medical->blood;
+        const bool hadTrauma = medical->bloodlossTrauma;
+        bloodMedicalUpdateOriginal(medical, frameTime);
+
+        const float after = medical->blood;
+        const bool gained = _finite(before) && _finite(after) && after > before;
+        if (gained)
+        {
+            // バニラが増やした血液だけを補正する。上限はこのキャラクターの最大血液量を使う。
+            const float scaled = ScaleBloodRecovery(before, after, medical->getMaxBlood(), multiplier);
+            medical->blood = scaled;
+            if (hadTrauma)
+            {
+                // バニラと同じ血液量のしきい値を、補正後の血液量で判定し直す。
+                medical->bloodlossTrauma = scaled <= bloodRecoveryTraumaThreshold;
+            }
+        }
+
+        static volatile LONG sampleCounts[2] = {};
+        if (AllowNpcEquipmentSample(sampleCounts[gained ? 1 : 0]))
+        {
+            char message[384];
+            sprintf_s(message, sizeof(message),
+                "[ESE] HEAL_RATE_BLOOD stats=%p mult=%.6f before=%.6f nativeAfter=%.6f"
+                " usedAfter=%.6f nativeGain=%.8f usedGain=%.8f bleedRate=%.8f",
+                static_cast<const void*>(stats), multiplier, before, after, medical->blood,
+                after - before, medical->blood - before, medical->currentBleedRate);
+            WriteLog(message);
+        }
     }
 
     // 筋力に装備補正を適用する。
@@ -1069,6 +2339,7 @@ namespace
     };
 
     const TooltipLocale additionalTooltipLocales[] = {
+        {TOOLTIP_SIMPLIFIED_CHINESE, "zh", "schinese", L"zh_CN", "\xE8\xA3\x85\xE5\xA4\x87\xE4\xBF\xAE\xE6\xAD\xA3 (ESE)\xEF\xBC\x9A"},
         {TOOLTIP_GERMAN, "de", "german", L"de_DE", "Ausr\xC3\xBCstungsmodifikator (ESE):"},
         {TOOLTIP_FRENCH, "fr", "french", L"fr_FR", "Modificateur d\xE2\x80\x99\xC3\xA9quipement (ESE) :"},
         {TOOLTIP_RUSSIAN, "ru", "russian", L"ru_RU", "\xD0\x9C\xD0\xBE\xD0\xB4\xD0\xB8\xD1\x84\xD0\xB8\xD0\xBA\xD0\xB0\xD1\x82\xD0\xBE\xD1\x80 \xD1\x8D\xD0\xBA\xD0\xB8\xD0\xBF\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xBA\xD0\xB8 (ESE):"},
@@ -1660,13 +2931,15 @@ namespace
         return darkUiFromConfig;
     }
 
-    std::string FormatEquipmentModifier(float multiplier, float addition, bool lightBackground)
+    std::string FormatEquipmentModifier(float multiplier, float addition, bool lightBackground,
+                                        bool lowerMultiplierIsBetter = false)
     {
         char value[128];
         // 装備ツールチップでは、バニラの明るい背景に濃い色を使う。
         const char* buffColour = lightBackground ? "#12340D" : "#a8b774";
         const char* debuffColour = lightBackground ? "#580D18" : "#d95353";
-        const char* multColour = multiplier > 1.0f ? buffColour : debuffColour;
+        const bool beneficial = lowerMultiplierIsBetter ? multiplier < 1.0f : multiplier > 1.0f;
+        const char* multColour = beneficial ? buffColour : debuffColour;
         const char* addColour = addition > 0.0f ? buffColour : debuffColour;
 
         if (addition == 0.0f)
@@ -1686,17 +2959,20 @@ namespace
         bool lightBackground,
         const std::string& label,
         float multiplier,
-        float addition = 0.0f
+        float addition = 0.0f,
+        bool lowerMultiplierIsBetter = false
     )
     {
-        if (!IsValidMultiplier(multiplier) || !_finite(addition) ||
+        const bool validMultiplier = lowerMultiplierIsBetter ? _finite(multiplier) != 0 : IsValidMultiplier(multiplier);
+        if (!validMultiplier || !_finite(addition) ||
             (multiplier == 1.0f && addition == 0.0f))
             return false;
 
         if (HasTooltipRow(lines, label))
             return false;
 
-        const std::string value = FormatEquipmentModifier(multiplier, addition, lightBackground);
+        const std::string value = FormatEquipmentModifier(multiplier, addition, lightBackground,
+            lowerMultiplierIsBetter);
 
         StringPair row(
             "-" + label,
@@ -1736,6 +3012,255 @@ namespace
         float addition;
     };
 
+    const char* IndoorCombatSpeedLabel(TooltipLanguage language)
+    {
+        switch (language)
+        {
+        case TOOLTIP_JAPANESE: return "\xE5\xB1\x8B\xE5\x86\x85\xE6\x88\xA6\xE9\x97\x98\xE9\x80\x9F\xE5\xBA\xA6 (ESE)";
+        case TOOLTIP_SIMPLIFIED_CHINESE: return "\xE5\xAE\xA4\xE5\x86\x85\xE6\x88\x98\xE6\x96\x97\xE9\x80\x9F\xE5\xBA\xA6 (ESE)";
+        case TOOLTIP_GERMAN: return "Kampfgeschwindigkeit in Innenr\xC3\xA4umen (ESE)";
+        case TOOLTIP_FRENCH: return "Vitesse de combat en int\xC3\xA9rieur (ESE)";
+        case TOOLTIP_RUSSIAN: return "\xD0\xA1\xD0\xBA\xD0\xBE\xD1\x80\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD0\xB1\xD0\xBE\xD1\x8F \xD0\xB2 \xD0\xBF\xD0\xBE\xD0\xBC\xD0\xB5\xD1\x89\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB8 (ESE)";
+        case TOOLTIP_PORTUGUESE: return "Velocidade de combate em interiores (ESE)";
+        case TOOLTIP_SPANISH: return "Velocidad de combate en interiores (ESE)";
+        case TOOLTIP_KOREAN: return "\xEC\x8B\xA4\xEB\x82\xB4 \xEC\xA0\x84\xED\x88\xAC \xEC\x86\x8D\xEB\x8F\x84 (ESE)";
+        default: return "Indoor combat speed (ESE)";
+        }
+    }
+
+    const char* HungerRateLabel(TooltipLanguage language)
+    {
+        switch (language)
+        {
+        case TOOLTIP_JAPANESE: return "\xE7\xA9\xBA\xE8\x85\xB9\xE9\x80\x9F\xE5\xBA\xA6 (ESE)";
+        case TOOLTIP_SIMPLIFIED_CHINESE: return "\xE9\xA5\xA5\xE9\xA5\xBF\xE9\x80\x9F\xE5\xBA\xA6 (ESE)";
+        case TOOLTIP_GERMAN: return "Hungerrate (ESE)";
+        case TOOLTIP_FRENCH: return "Taux de faim (ESE)";
+        case TOOLTIP_RUSSIAN: return "\xD0\xA1\xD0\xBA\xD0\xBE\xD1\x80\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C \xD1\x80\xD0\xBE\xD1\x81\xD1\x82\xD0\xB0 \xD0\xB3\xD0\xBE\xD0\xBB\xD0\xBE\xD0\xB4\xD0\xB0 (ESE)";
+        case TOOLTIP_PORTUGUESE: return "Taxa de fome (ESE)";
+        case TOOLTIP_SPANISH: return "Tasa de hambre (ESE)";
+        case TOOLTIP_KOREAN: return "\xED\x97\x88\xEA\xB8\xB0 \xEC\xA6\x9D\xEA\xB0\x80\xEC\x9C\xA8 (ESE)";
+        default: return "Hunger rate (ESE)";
+        }
+    }
+
+    const char* CriticalChanceLabel(TooltipLanguage language)
+    {
+        static const char* const labels[] = {
+            "\x43\x72\x69\x74\x69\x63\x61\x6C\x20\x48\x69\x74\x20\x43\x68\x61\x6E\x63\x65 (ESE)",
+            "\xE3\x82\xAF\xE3\x83\xAA\xE3\x83\x86\xE3\x82\xA3\xE3\x82\xAB\xE3\x83\xAB\xE7\x8E\x87 (ESE)",
+            "\xE6\x9A\xB4\xE5\x87\xBB\xE7\x8E\x87 (ESE)",
+            "\x4B\x72\x69\x74\x69\x73\x63\x68\x65\x20\x54\x72\x65\x66\x66\x65\x72\x63\x68\x61\x6E\x63\x65 (ESE)",
+            "\x43\x68\x61\x6E\x63\x65\x20\x64\x65\x20\x63\x6F\x75\x70\x20\x63\x72\x69\x74\x69\x71\x75\x65 (ESE)",
+            "\xD0\xA8\xD0\xB0\xD0\xBD\xD1\x81\x20\xD0\xBA\xD1\x80\xD0\xB8\xD1\x82\xD0\xB8\xD1\x87\xD0\xB5\xD1\x81\xD0\xBA\xD0\xBE\xD0\xB3\xD0\xBE\x20\xD1\x83\xD0\xB4\xD0\xB0\xD1\x80\xD0\xB0 (ESE)",
+            "\x43\x68\x61\x6E\x63\x65\x20\x64\x65\x20\x61\x63\x65\x72\x74\x6F\x20\x63\x72\xC3\xAD\x74\x69\x63\x6F (ESE)",
+            "\x50\x72\x6F\x62\x61\x62\x69\x6C\x69\x64\x61\x64\x20\x64\x65\x20\x67\x6F\x6C\x70\x65\x20\x63\x72\xC3\xAD\x74\x69\x63\x6F (ESE)",
+            "\xEC\xB9\x98\xEB\xAA\x85\xED\x83\x80\x20\xED\x99\x95\xEB\xA5\xA0 (ESE)"
+        };
+        return labels[language >= TOOLTIP_ENGLISH && language <= TOOLTIP_KOREAN ? language : TOOLTIP_ENGLISH];
+    }
+
+    const char* DarknessReductionLabel(TooltipLanguage language)
+    {
+        static const char* const labels[] = {
+            "Darkness Penalty Reduction (ESE)",
+            "\xE6\x9A\x97\xE9\x97\x87\xE3\x83\x9A\xE3\x83\x8A\xE3\x83\xAB\xE3\x83\x86\xE3\x82\xA3\xE8\xBB\xBD\xE6\xB8\x9B (ESE)",
+            "\xE9\xBB\x91\xE6\x9A\x97\xE6\x83\xA9\xE7\xBD\x9A\xE5\x87\x8F\xE5\x85\x8D (ESE)",
+            "Verringerung des Dunkelheitsmalus (ESE)",
+            "\x52\xC3\xA9\x64\x75\x63\x74\x69\x6F\x6E\x20\x64\x75\x20\x6D\x61\x6C\x75\x73\x20\x64\xE2\x80\x99\x6F\x62\x73\x63\x75\x72\x69\x74\xC3\xA9 (ESE)",
+            "\xD0\xA1\xD0\xBD\xD0\xB8\xD0\xB6\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5\x20\xD1\x88\xD1\x82\xD1\x80\xD0\xB0\xD1\x84\xD0\xB0\x20\xD0\xB7\xD0\xB0\x20\xD1\x82\xD0\xB5\xD0\xBC\xD0\xBD\xD0\xBE\xD1\x82\xD1\x83 (ESE)",
+            "\x52\x65\x64\x75\xC3\xA7\xC3\xA3\x6F\x20\x64\x61\x20\x70\x65\x6E\x61\x6C\x69\x64\x61\x64\x65\x20\x70\x6F\x72\x20\x65\x73\x63\x75\x72\x69\x64\xC3\xA3\x6F (ESE)",
+            "\x52\x65\x64\x75\x63\x63\x69\xC3\xB3\x6E\x20\x64\x65\x20\x70\x65\x6E\x61\x6C\x69\x7A\x61\x63\x69\xC3\xB3\x6E\x20\x70\x6F\x72\x20\x6F\x73\x63\x75\x72\x69\x64\x61\x64 (ESE)",
+            "\xEC\x96\xB4\xEB\x91\xA0\x20\xED\x8E\x98\xEB\x84\x90\xED\x8B\xB0\x20\xEA\xB0\x90\xEC\x86\x8C (ESE)"
+        };
+        return labels[language >= TOOLTIP_ENGLISH && language <= TOOLTIP_KOREAN ? language : TOOLTIP_ENGLISH];
+    }
+
+    const char* HealRateLabel(TooltipLanguage language)
+    {
+        switch (language)
+        {
+        case TOOLTIP_JAPANESE: return "\xE5\x9B\x9E\xE5\xBE\xA9\xE9\x80\x9F\xE5\xBA\xA6 (ESE)";
+        case TOOLTIP_SIMPLIFIED_CHINESE: return "\xE6\x81\xA2\xE5\xA4\x8D\xE9\x80\x9F\xE5\xBA\xA6 (ESE)";
+        case TOOLTIP_GERMAN: return "Heilungsrate (ESE)";
+        case TOOLTIP_FRENCH: return "\x56\x69\x74\x65\x73\x73\x65\x20\x64\x65\x20\x67\x75\xC3\xA9\x72\x69\x73\x6F\x6E (ESE)";
+        case TOOLTIP_RUSSIAN: return "\xD0\xA1\xD0\xBA\xD0\xBE\xD1\x80\xD0\xBE\xD1\x81\xD1\x82\xD1\x8C\x20\xD0\xB2\xD0\xBE\xD1\x81\xD1\x81\xD1\x82\xD0\xB0\xD0\xBD\xD0\xBE\xD0\xB2\xD0\xBB\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F (ESE)";
+        case TOOLTIP_PORTUGUESE: return "\x54\x61\x78\x61\x20\x64\x65\x20\x72\x65\x63\x75\x70\x65\x72\x61\xC3\xA7\xC3\xA3\x6F (ESE)";
+        case TOOLTIP_SPANISH: return "\x54\x61\x73\x61\x20\x64\x65\x20\x63\x75\x72\x61\x63\x69\xC3\xB3\x6E (ESE)";
+        case TOOLTIP_KOREAN: return "\xED\x9A\x8C\xEB\xB3\xB5\x20\xEC\x86\x8D\xEB\x8F\x84 (ESE)";
+        default: return "Heal rate (ESE)";
+        }
+    }
+
+    const char* const weatherTooltipNames[][weatherProtectionFieldCount] = {
+        {"Acid", "Burning", "Duststorms", "Gas"},
+        {"\xE9\x85\xB8", "\xE7\x81\xAB\xE5\x82\xB7", "\xE7\xA0\x82\xE5\xB5\x90", "\xE3\x82\xAC\xE3\x82\xB9"},
+        {"\xE9\x85\xB8", "\xE7\x83\xA7\xE4\xBC\xA4", "\xE6\xB2\x99\xE5\xB0\x98\xE6\x9A\xB4", "\xE6\xAF\x92\xE6\xB0\x94"},
+        {"S\xC3\xA4ure", "Verbrennungen", "Sandst\xC3\xBCrme", "Gas"},
+        {"Acide", "Br\xC3\xBBlures", "Temp\xC3\xAAtes de sable", "Gaz"},
+        {"\xD0\x9A\xD0\xB8\xD1\x81\xD0\xBB\xD0\xBE\xD1\x82\xD0\xB0", "\xD0\x9E\xD0\xB6\xD0\xBE\xD0\xB3\xD0\xB8", "\xD0\x9F\xD1\x8B\xD0\xBB\xD1\x8C\xD0\xBD\xD1\x8B\xD0\xB5 \xD0\xB1\xD1\x83\xD1\x80\xD0\xB8", "\xD0\x93\xD0\xB0\xD0\xB7"},
+        {"\xC3\x81" "cido", "Queimaduras", "Tempestades de areia", "G\xC3\xA1s"},
+        {"\xC3\x81" "cido", "Quemaduras", "Tormentas de arena", "Gas"},
+        {"\xEC\x82\xB0\xEC\x84\xB1", "\xED\x99\x94\xEC\x83\x81", "\xEB\xAA\xA8\xEB\x9E\x98\xED\x8F\xAD\xED\x92\x8D", "\xEA\xB0\x80\xEC\x8A\xA4"},
+    };
+
+    std::string WeatherTooltipName(TooltipLanguage language, size_t field)
+    {
+        const char* const key = weatherTooltipNames[TOOLTIP_ENGLISH][field];
+        if (language != TOOLTIP_JAPANESE)
+        {
+            // 装備ツールチップに使われる短い天候名をゲームの翻訳から取得する。
+            const char* translated = FindGameTooltipText(language, key);
+            if (!translated && field == 2)
+                translated = FindGameTooltipText(language, "Duststorm");
+            if (translated)
+                return translated;
+        }
+        return weatherTooltipNames[language][field];
+    }
+
+    std::string GetWeatherTooltipHeader(TooltipLanguage language)
+    {
+        static const char* const fallback[] = {
+            "[Weather Protection]",
+            "[\xE8\x80\x90\xE5\xA4\xA9\xE5\x80\x99\xE6\x80\xA7\xE8\x83\xBD]",
+            "[\xE5\xA4\xA9\xE6\xB0\x94\xE9\x98\xB2\xE6\x8A\xA4]",
+            "[Wetterschutz]",
+            "[Protection climatique]",
+            "[\xD0\x97\xD0\xB0\xD1\x89\xD0\xB8\xD1\x82\xD0\xB0 \xD0\xBE\xD1\x82 \xD0\xBF\xD0\xBE\xD0\xB3\xD0\xBE\xD0\xB4\xD1\x8B]",
+            "[Prote\xC3\xA7\xC3\xA3o clim\xC3\xA1tica]",
+            "[Protecci\xC3\xB3n clim\xC3\xA1tica]",
+            "[\xEB\x82\xA0\xEC\x94\xA8 \xEB\xB3\xB4\xED\x98\xB8]"
+        };
+        // 日本語の見出しはバニラ装備の表示に合わせる。
+        if (language == TOOLTIP_JAPANESE)
+            return fallback[language];
+
+        static const char* const keys[] = {
+            "[Weather Protection]", "[Weather protection]", "Weather Protection", "Weather protection"
+        };
+        for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
+        {
+            const char* translated = FindGameTooltipText(language, keys[i]);
+            if (translated && translated[0] != '\0')
+                return translated[0] == '[' ? std::string(translated) : "[" + std::string(translated) + "]";
+        }
+        return fallback[language];
+    }
+
+    std::string FormatWeatherTooltipValue(float fraction)
+    {
+        const double percent = static_cast<double>(fraction) * 100.0;
+        const double whole = static_cast<int>(percent + 0.5);
+        char value[32];
+        if (percent - whole < 0.00001 && whole - percent < 0.00001)
+            sprintf_s(value, sizeof(value), "%.0f%%", whole);
+        else
+            sprintf_s(value, sizeof(value), "%.1f%%", percent);
+        return value;
+    }
+
+    size_t FindNativeWeatherTooltipRow(const TooltipLines& lines, const std::string& name)
+    {
+        for (size_t i = 0; i < lines.size(); ++i)
+        {
+            const std::string caption = StripTooltipColour(lines[i].s1);
+            if ((caption == name || caption == "-" + name || caption == "- " + name) &&
+                StripTooltipColour(lines[i].s2).find('%') != std::string::npos)
+                return i;
+        }
+        return lines.size();
+    }
+
+    size_t InsertWeatherTooltipSection(TooltipLines& lines, size_t position,
+                                       TooltipLanguage language, bool isArmour, bool lightBackground,
+                                       const bool* configured, const float* fractions)
+    {
+        const size_t missing = lines.size();
+        std::string names[weatherProtectionFieldCount];
+        size_t nativeRows[weatherProtectionFieldCount];
+        size_t firstNativeRow = missing;
+        size_t lastNativeRow = 0;
+        size_t nativeCount = 0;
+        bool hasNativeSection = false;
+        for (size_t field = 0; field < weatherProtectionFieldCount; ++field)
+        {
+            names[field] = WeatherTooltipName(language, field);
+            nativeRows[field] = isArmour ? FindNativeWeatherTooltipRow(lines, names[field]) : missing;
+            if (nativeRows[field] != missing)
+            {
+                hasNativeSection = true;
+                firstNativeRow = (std::min)(firstNativeRow, nativeRows[field]);
+                lastNativeRow = (std::max)(lastNativeRow, nativeRows[field]);
+                ++nativeCount;
+            }
+        }
+
+        size_t changedRows = 0;
+        size_t hiddenRows[weatherProtectionFieldCount];
+        size_t hiddenCount = 0;
+        for (size_t field = 0; field < weatherProtectionFieldCount; ++field)
+        {
+            if (!configured[field] || nativeRows[field] == missing)
+                continue;
+
+            if (fractions[field] == 0.0f)
+            {
+                hiddenRows[hiddenCount++] = nativeRows[field];
+                continue;
+            }
+
+            // 元の行名・色指定・表示属性を維持して、保護率だけを差し替える。
+            StringPair& row = lines[nativeRows[field]];
+            const size_t prefixLength = row.s2.size() - StripTooltipColour(row.s2).size();
+            row.s2 = row.s2.substr(0, prefixLength) + FormatWeatherTooltipValue(fractions[field]);
+            ++changedRows;
+        }
+
+        if (hasNativeSection)
+            position = lastNativeRow + 1;
+
+        // 新しい欄は既存のスキル補正の後ろにまとめ、バニラの耐天候欄と同じ順に表示する。
+        const char* colour = lightBackground ? "#12340D" : "#a8b774";
+        const size_t displayOrder[] = { 2, 0, 1, 3 };
+        bool addedRows = false;
+        for (size_t i = 0; i < weatherProtectionFieldCount; ++i)
+        {
+            const size_t field = displayOrder[i];
+            if (!configured[field] || fractions[field] == 0.0f || nativeRows[field] != missing)
+                continue;
+
+            if (!hasNativeSection)
+            {
+                StringPair header(GetWeatherTooltipHeader(language), "");
+                header.val1 = 0.0f;
+                lines.insert(lines.begin() + position, header);
+                ++position;
+                ++changedRows;
+                hasNativeSection = true;
+            }
+
+            StringPair row(std::string(colour) + "-" + names[field],
+                           colour + FormatWeatherTooltipValue(fractions[field]));
+            row.val1 = 0.0f;
+            lines.insert(lines.begin() + position, row);
+            ++position;
+            ++changedRows;
+            addedRows = true;
+        }
+
+        const bool removeHeader = hiddenCount != 0 && hiddenCount == nativeCount && !addedRows &&
+            firstNativeRow != 0 && lastNativeRow - firstNativeRow + 1 == nativeCount &&
+            StripTooltipColour(lines[firstNativeRow - 1].s1) == GetWeatherTooltipHeader(language);
+        // 元の行番号がずれないように末尾から、0% に上書きした行だけを消す。
+        std::sort(hiddenRows, hiddenRows + hiddenCount);
+        for (size_t i = hiddenCount; i > 0; --i)
+            lines.erase(lines.begin() + hiddenRows[i - 1]);
+        if (removeHeader)
+            lines.erase(lines.begin() + firstNativeRow - 1);
+        return changedRows + hiddenCount + (removeHeader ? 1 : 0);
+    }
+
     void AppendEquipmentTooltip(
         const Item* item,
         TooltipLines& lines,
@@ -1751,6 +3276,7 @@ namespace
 
         size_t insertedCount = 0;
         size_t startPosition = 0;
+        bool weatherCommitted = false;
 
         try
         {
@@ -1834,7 +3360,74 @@ namespace
                 labels[i] = label;
                 hasRows = true;
             }
-            if (!hasRows)
+            float indoorSpeed = 1.0f;
+            std::string indoorLabel;
+            if (InterlockedCompareExchange(&indoorCombatSpeedEnabled, 0, 0) != 0 &&
+                ReadIndoorCombatSpeed(data, indoorSpeed))
+            {
+                if (!languageKnown)
+                {
+                    language = GetTooltipLanguage();
+                    languageKnown = true;
+                }
+                const char* label = IndoorCombatSpeedLabel(language);
+                if (!HasTooltipRow(lines, label))
+                    indoorLabel = label;
+            }
+            const float hungerRate = ReadHungerRateMultiplier(data);
+            std::string hungerLabel;
+            if (InterlockedCompareExchange(&hungerRateEnabled, 0, 0) != 0 && hungerRate != 1.0f)
+            {
+                if (!languageKnown)
+                    language = GetTooltipLanguage();
+                const char* label = HungerRateLabel(language);
+                if (!HasTooltipRow(lines, label))
+                    hungerLabel = label;
+            }
+            const float healRate = ReadMultiplier(data, healRateKey);
+            std::string healLabel;
+            if (InterlockedCompareExchange(&healRateEnabled, 0, 0) != 0 && healRate != 1.0f)
+            {
+                if (!languageKnown)
+                    language = GetTooltipLanguage();
+                const char* label = HealRateLabel(language);
+                if (!HasTooltipRow(lines, label))
+                    healLabel = label;
+            }
+            const float reduction = ReadDarknessReduction(data);
+            std::string darknessLabel;
+            if (reduction > 0.0f && InterlockedCompareExchange(&darknessReductionEnabled, 0, 0))
+            {
+                if (!languageKnown) language = GetTooltipLanguage();
+                languageKnown = true;
+                const char* label = DarknessReductionLabel(language);
+                if (!HasTooltipRow(lines, label)) darknessLabel = label;
+            }
+            const float criticalChance = ReadCriticalChance(data);
+            std::string criticalLabel;
+            if (criticalChance > 0.0f)
+            {
+                if (!languageKnown) language = GetTooltipLanguage();
+                languageKnown = true;
+                const char* label = CriticalChanceLabel(language);
+                if (!HasTooltipRow(lines, label)) criticalLabel = label;
+            }
+            float weatherFractions[weatherProtectionFieldCount] = {};
+            bool weatherConfigured[weatherProtectionFieldCount] = {};
+            bool hasWeatherRows = false;
+            for (size_t field = 0; field < weatherProtectionFieldCount; ++field)
+            {
+                weatherConfigured[field] = ReadWeatherProtection(data, field, weatherFractions[field]);
+                if (weatherConfigured[field] && !languageKnown)
+                {
+                    language = GetTooltipLanguage();
+                    languageKnown = true;
+                }
+                hasWeatherRows = hasWeatherRows || weatherConfigured[field];
+            }
+            const bool hasSkillRows = hasRows || !indoorLabel.empty() ||
+                !hungerLabel.empty() || !healLabel.empty() || !darknessLabel.empty() || !criticalLabel.empty();
+            if (!hasSkillRows && !hasWeatherRows)
                 return;
 
             size_t position = lines.size();
@@ -1873,7 +3466,7 @@ namespace
                     : "[ESE] Equipment tooltip palette: Dark UI.");
             }
 
-            if (addHeader)
+            if (addHeader && hasSkillRows)
             {
                 StringPair header(
                     GetSkillsHeader(language),
@@ -1900,6 +3493,50 @@ namespace
                 {
                     ++insertedCount;
                 }
+            }
+
+            if (!indoorLabel.empty())
+            {
+                StringPair row("-" + indoorLabel,
+                    FormatEquipmentModifier(indoorSpeed, 0.0f, lightBackground));
+                row.val1 = 0.0f;
+                lines.insert(lines.begin() + position, row);
+                ++insertedCount;
+            }
+
+            if (!hungerLabel.empty() &&
+                InsertTooltipMultiplier(lines, position, lightBackground, hungerLabel, hungerRate, 0.0f, true))
+                ++insertedCount;
+
+            if (!criticalLabel.empty())
+            {
+                const char* colour = lightBackground ? "#12340D" : "#a8b774";
+                StringPair row("-" + criticalLabel, colour + FormatWeatherTooltipValue(criticalChance));
+                row.val1 = 0.0f;
+                lines.insert(lines.begin() + position, row);
+                ++insertedCount;
+            }
+            if (!darknessLabel.empty())
+            {
+                const char* colour = lightBackground ? "#12340D" : "#a8b774";
+                StringPair row("-" + darknessLabel, colour + FormatWeatherTooltipValue(reduction));
+                row.val1 = 0.0f;
+                lines.insert(lines.begin() + position, row);
+                ++insertedCount;
+            }
+
+            if (!healLabel.empty() &&
+                InsertTooltipMultiplier(lines, position, lightBackground, healLabel, healRate, 0.0f))
+                ++insertedCount;
+
+            if (hasWeatherRows)
+            {
+                // 天候欄は既存行も変更するため、整形が完了してから一括で反映する。
+                TooltipLines updated(lines);
+                insertedCount += InsertWeatherTooltipSection(updated, position, language,
+                    data->type == ARMOUR, lightBackground, weatherConfigured, weatherFractions);
+                lines.swap(updated);
+                weatherCommitted = true;
             }
 
             if (insertedCount != 0)
@@ -1944,7 +3581,7 @@ namespace
         catch (...)
         {
             // ESEが追加した行だけを取り除く。
-            if (insertedCount != 0 &&
+            if (!weatherCommitted && insertedCount != 0 &&
                 startPosition <= lines.size() &&
                 insertedCount <= lines.size() - startPosition)
             {
@@ -1993,12 +3630,47 @@ namespace
         );
     }
 
+    void AppendCrossbowPenetrationTooltip(Crossbow* self, TooltipLines& lines)
+    {
+        if (!IsEnabled() || !crossbowShotReady || !crossbowHarpoonReady || !self || !self->data)
+            return;
+        const float value = ReadCrossbowArmourPenetration(self->data);
+        if (value == 0.0f)
+            return;
+        const TooltipLanguage language = GetTooltipLanguage();
+        static const char* const names[] = {
+            "Armour penetration",
+            "\xE8\xA3\x85\xE7\x94\xB2\xE8\xB2\xAB\xE9\x80\x9A\xE7\x8E\x87",
+            "\xE6\x8A\xA4\xE7\x94\xB2\xE7\xA9\xBF\xE9\x80\x8F",
+            "R\xC3\xBCstungsdurchdringung",
+            "P\xC3\xA9n\xC3\xA9tration d\xE2\x80\x99" "armure",
+            "\xD0\x9F\xD1\x80\xD0\xBE\xD0\xB1\xD0\xB8\xD0\xB2\xD0\xB0\xD0\xBD\xD0\xB8\xD0\xB5 \xD0\xB1\xD1\x80\xD0\xBE\xD0\xBD\xD0\xB8",
+            "Penetra\xC3\xA7\xC3\xA3o de armadura",
+            "Penetraci\xC3\xB3n de armadura",
+            "\xEB\xB0\xA9\xEC\x96\xB4\xEA\xB5\xAC \xEA\xB4\x80\xED\x86\xB5",
+        };
+        const char* translated = FindGameTooltipText(language, names[0]);
+        const std::string label = translated && translated[0] ? translated : names[language];
+        if (HasTooltipRow(lines, label))
+            return;
+        const bool lightBackground = !IsDarkUiActive();
+        const char* colour = value > 0.0f ?
+            (lightBackground ? "#12340D" : "#a8b774") :
+            (lightBackground ? "#580D18" : "#d95353");
+        char text[64];
+        sprintf_s(text, sizeof(text), "%s%.1f%%", colour, static_cast<double>(value) * 100.0);
+        StringPair row("-" + label, std::string(text));
+        row.val1 = 0.0f;
+        lines.push_back(row);
+    }
+
     void CrossbowTooltip_Hook(
         Crossbow* self,
         TooltipLines& lines
     )
     {
         CrossbowTooltip_Original(self, lines);
+        AppendCrossbowPenetrationTooltip(self, lines);
 
         AppendEquipmentTooltip(
             self,
@@ -2071,6 +3743,120 @@ namespace
         return true;
     }
 
+    bool IsReadableExecutableRange(const BYTE* address, size_t length)
+    {
+        MEMORY_BASIC_INFORMATION memory;
+        if (!address || !VirtualQuery(address, &memory, sizeof(memory)) ||
+            memory.State != MEM_COMMIT ||
+            (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
+            return false;
+
+        const DWORD protection = memory.Protect & 0xFF;
+        if (protection != PAGE_EXECUTE_READ && protection != PAGE_EXECUTE_READWRITE &&
+            protection != PAGE_EXECUTE_WRITECOPY)
+            return false;
+
+        const ULONG_PTR offset = reinterpret_cast<ULONG_PTR>(address) -
+            reinterpret_cast<ULONG_PTR>(memory.BaseAddress);
+        return offset < memory.RegionSize && length <= memory.RegionSize - offset;
+    }
+
+    const BYTE* FindBloodMedicalUpdateTarget(const BYTE* entry, const BYTE (&expected)[17])
+    {
+        if (memcmp(entry, expected, sizeof(expected)) == 0)
+            return entry;
+
+        // 実機で確認した E9 → FF25 の中継だけを扱う。入口の残りの命令も照合する。
+        const size_t jumpSize = 5;
+        if (entry[0] != 0xE9 ||
+            memcmp(entry + jumpSize, expected + jumpSize, sizeof(expected) - jumpSize) != 0)
+            return NULL;
+
+        LONG displacement;
+        memcpy(&displacement, entry + 1, sizeof(displacement));
+        const BYTE* const relay = reinterpret_cast<const BYTE*>(
+            reinterpret_cast<LONG_PTR>(entry + jumpSize) + displacement);
+
+        const BYTE indirectJump[] = { 0xFF,0x25,0,0,0,0 };
+        const size_t relayJumpSize = sizeof(indirectJump) + sizeof(ULONG_PTR);
+        const size_t copiedLength = 7;
+        if (!IsReadableExecutableRange(relay, relayJumpSize * 2 + copiedLength) ||
+            memcmp(relay, indirectJump, sizeof(indirectJump)) != 0)
+            return NULL;
+
+        // 中継直後に元のプロローグと、その続きへ戻るジャンプがあることを確かめる。
+        const BYTE* const original = relay + relayJumpSize;
+        if (memcmp(original, expected, copiedLength) != 0 ||
+            memcmp(original + copiedLength, indirectJump, sizeof(indirectJump)) != 0)
+            return NULL;
+
+        ULONG_PTR resumeAddress;
+        memcpy(&resumeAddress, original + copiedLength + sizeof(indirectJump), sizeof(resumeAddress));
+        if (resumeAddress != reinterpret_cast<ULONG_PTR>(entry + copiedLength))
+            return NULL;
+
+        // 置き換え先を包むことで、既存の処理が元の関数を呼ばない場合にも血液更新を観測する。
+        ULONG_PTR destination;
+        memcpy(&destination, relay + sizeof(indirectJump), sizeof(destination));
+        const BYTE* const target = reinterpret_cast<const BYTE*>(destination);
+        if (target == entry || target == relay || target == original ||
+            !IsReadableExecutableRange(target, 1))
+            return NULL;
+
+        return target;
+    }
+
+    void InstallBloodHealRate()
+    {
+        const BYTE* const image = reinterpret_cast<const BYTE*>(GetModuleHandleW(NULL));
+        if (!image)
+        {
+            WriteLog("[ESE] Blood heal rate hook skipped: game module unavailable.");
+            return;
+        }
+
+        const BYTE* const nativeEntry = image + 0x651570;
+        const BYTE entry[] = {
+            0x48,0x8B,0xC4, 0x48,0x89,0x58,0x20, 0x55,0x56,0x57, 0x48,0x81,0xEC,0xD0,0,0,0
+        };
+        const BYTE traumaCheck[] = {
+            0x0F,0x2F,0x05,0x95,0xA8,0x05,0x01, 0x76,0x07, 0xC6,0x86,0x63,0x01,0,0,0
+        };
+        if (memcmp(image + 0x651C14, traumaCheck, sizeof(traumaCheck)) != 0)
+        {
+            WriteLog("[ESE] Blood heal rate hook skipped: blood update signature mismatch.");
+            return;
+        }
+
+        const BYTE* const target = FindBloodMedicalUpdateTarget(nativeEntry, entry);
+        if (!target)
+        {
+            WriteLog("[ESE] Blood heal rate hook skipped: unrecognized medical update entry.");
+            return;
+        }
+
+        memcpy(&bloodRecoveryTraumaThreshold, image + 0x16AC4B0,
+            sizeof(bloodRecoveryTraumaThreshold));
+        if (!_finite(bloodRecoveryTraumaThreshold))
+        {
+            WriteLog("[ESE] Blood heal rate hook skipped: invalid blood recovery threshold.");
+            return;
+        }
+
+        char message[256];
+        sprintf_s(message, sizeof(message),
+            "[ESE] Blood heal rate target route=%s native=%p target=%p",
+            target == nativeEntry ? "native" : "existing-detour",
+            static_cast<const void*>(nativeEntry), static_cast<const void*>(target));
+        WriteLog(message);
+
+        if (InstallHook("Blood heal rate", reinterpret_cast<intptr_t>(target),
+            reinterpret_cast<void*>(&BloodMedicalUpdate_Hook), &bloodMedicalUpdateOriginal))
+        {
+            InterlockedExchange(&healRateEnabled, 1);
+        }
+    }
+
     // キャラクターの能力値詳細にESE補正欄を追加する処理。
 
     typedef bool (*StatPenaltiesFn)(
@@ -2106,6 +3892,7 @@ namespace
     volatile LONG statTooltipLogCounts[STAT_END] = {0};
 
     const uint32_t maxStatTooltipRows = 64;
+    volatile LONG hungerTooltipLogCount = 0;
 
     const char* equipmentModifierJP =
         "\xE8\xA3\x85\xE5\x82\x99"
@@ -2166,7 +3953,10 @@ namespace
         int stat;
         float multiplier;
         float addition;
+        float indoorCombatSpeed;
+        bool hasModifier;
         bool allowAppend;
+        bool hungerRate;
         bool hasHudTotal;
         int hudTotal;
         DWORD tick;
@@ -2218,13 +4008,13 @@ namespace
     }
 
     unsigned __int64 StatTooltipSignature(
-        const lektor<StringPair>& lines
+        const lektor<StringPair>& lines, uint32_t count
     )
     {
         unsigned __int64 hash =
             14695981039346656037ULL;
 
-        for (uint32_t i = 0; i < lines.size(); ++i)
+        for (uint32_t i = 0; i < count; ++i)
         {
             HashTooltipString(hash, lines[i].s1);
             HashTooltipString(hash, lines[i].s2);
@@ -2302,7 +4092,8 @@ namespace
         StatsEnumerated stat,
         const lektor<StringPair>& lines,
         bool allowAppend = false,
-        const int* hudTotal = NULL
+        const int* hudTotal = NULL,
+        bool hungerRate = false
     )
     {
         ClearPendingStatTooltip();
@@ -2317,7 +4108,7 @@ namespace
         while (configuredStatIndex < configuredStatCount && configuredStats[configuredStatIndex].stat != stat)
             ++configuredStatIndex;
 
-        if (configuredStatIndex == configuredStatCount && stat != STAT_STRENGTH &&
+        if (!hungerRate && configuredStatIndex == configuredStatCount && stat != STAT_STRENGTH &&
             stat != STAT_STEALTH && stat != STAT_ASSASSINATION &&
             stat != STAT_DEXTERITY && stat != STAT_DODGE &&
             stat != STAT_MELEE_ATTACK && stat != STAT_MELEE_DEFENCE && stat != STAT_LOCKPICKING && stat != STAT_SCIENCE && stat != STAT_LABOURING)
@@ -2332,6 +4123,7 @@ namespace
                 GetModifiers(stats);
 
             const float multiplier =
+                hungerRate ? modifiers.hungerRate :
                 configuredStatIndex < configuredStatCount ? modifiers.configured[configuredStatIndex] :
                 stat == STAT_LABOURING ? modifiers.labouring :
                 stat == STAT_SCIENCE ? modifiers.science :
@@ -2346,17 +4138,17 @@ namespace
                     (stat == STAT_MELEE_DEFENCE ? modifiers.meleeDefence : modifiers.assassination)))));
 
             const float addition =
+                hungerRate ? 0.0f :
                 stat == STAT_LOCKPICKING && stats->lockpicking <= 0.0f ? 0.0f :
                 stat == STAT_STRENGTH ? modifiers.strengthAdd :
                                 (stat == STAT_DEXTERITY ? modifiers.dexterityAdd :
                     (stat > STAT_NONE && stat < STAT_END ? modifiers.flatBonus[stat] : 0.0f));
-            if (!IsValidMultiplier(multiplier) ||
-                (multiplier == 1.0f && addition == 0.0f))
-            {
-                return;
-            }
-
-            if (FindStatTooltipInsertPosition(lines, stat, allowAppend) < 0)
+            const bool valid = hungerRate ? _finite(multiplier) != 0 : IsValidMultiplier(multiplier);
+            const bool hasModifier = valid && (multiplier != 1.0f || addition != 0.0f) &&
+                FindStatTooltipInsertPosition(lines, stat, allowAppend) >= 0;
+            const float indoorSpeed = !hungerRate && stat == STAT_DEXTERITY
+                ? GetAppliedIndoorSpeed(stats) : 1.0f;
+            if (!hasModifier && indoorSpeed == 1.0f)
                 return;
 
             StatTooltipContext context = {0};
@@ -2367,13 +4159,16 @@ namespace
             context.stat = static_cast<int>(stat);
             context.multiplier = multiplier;
             context.addition = addition;
+            context.indoorCombatSpeed = indoorSpeed;
+            context.hasModifier = hasModifier;
             context.allowAppend = allowAppend;
-            context.hasHudTotal = hudTotal != NULL;
-            if (hudTotal)
+            context.hungerRate = hungerRate;
+            context.hasHudTotal = hasModifier && hudTotal != NULL;
+            if (context.hasHudTotal)
                 context.hudTotal = *hudTotal;
             context.tick = GetTickCount();
             context.signature =
-                StatTooltipSignature(lines);
+                StatTooltipSignature(lines, lines.size());
 
             pendingStatTooltip = context;
         }
@@ -2388,22 +4183,24 @@ namespace
         const lektor<StringPair>& lines
     )
     {
-        if (!context.source ||
-            context.source != &lines ||
-            context.storage != lines.stuff ||
+        if (!context.source || !IsValidStatTooltip(lines) ||
+            GetTickCount() - context.tick > 250)
+            return false;
+
+        if (context.hungerRate)
+        {
+            // 空腹ゲージは共通の空腹速度内訳の後ろに体調の説明を追加できる。
+            // 元の全行が先頭に残っていれば、格納先が変わっても同じ内訳と判断する。
+            if (lines.size() < context.count)
+                return false;
+        }
+        else if (context.source != &lines || context.storage != lines.stuff ||
             context.count != lines.size())
         {
             return false;
         }
 
-        if (!IsValidStatTooltip(lines))
-            return false;
-
-        if (GetTickCount() - context.tick > 250)
-            return false;
-
-        return context.signature ==
-            StatTooltipSignature(lines);
+        return context.signature == StatTooltipSignature(lines, context.count);
     }
 
     class ScopedStatTooltipContext
@@ -2468,42 +4265,41 @@ namespace
             const StatTooltipContext& context
         )
         {
-            const float multiplier = context.multiplier;
-            const float addition = context.addition;
-            if (storage ||
-                !IsValidStatTooltip(source) ||
-                position < 0 ||
-                position > static_cast<int>(source.size()) ||
-                !IsValidMultiplier(multiplier) || !_finite(addition) ||
-                (multiplier == 1.0f && addition == 0.0f))
-            {
+            const bool showModifier = context.hasModifier && position >= 0 &&
+                position <= static_cast<int>(source.size());
+            const bool showIndoorSpeed = context.indoorCombatSpeed != 1.0f &&
+                IsValidMultiplier(context.indoorCombatSpeed);
+
+            if (storage || !IsValidStatTooltip(source) || (!showModifier && !showIndoorSpeed))
                 return false;
-            }
 
-            allocated = source.size() + 1;
-
-            storage = static_cast<StringPair*>(
-                ::operator new(
-                    sizeof(StringPair) * allocated
-                )
-            );
+            allocated = source.size() + (showModifier ? 1 : 0) + (showIndoorSpeed ? 1 : 0);
+            storage = static_cast<StringPair*>(::operator new(sizeof(StringPair) * allocated));
 
             const TooltipLanguage language = GetTooltipLanguage();
-            const std::string label = GetEquipmentModifierLabel(language);
+            const std::string modifierLabel = GetEquipmentModifierLabel(language);
+            const std::string modifierValue = showModifier
+                ? FormatEquipmentModifier(context.multiplier, context.addition, false, context.hungerRate)
+                : std::string();
+            const std::string indoorLabel = std::string(IndoorCombatSpeedLabel(language)) + ":";
+            const std::string indoorValue = showIndoorSpeed
+                ? FormatEquipmentModifier(context.indoorCombatSpeed, 0.0f, false)
+                : std::string();
+            const uint32_t indoorPosition = (std::min)(static_cast<uint32_t>(2), source.size());
 
-            const std::string value = FormatEquipmentModifier(multiplier, addition, false);
-
-            for (uint32_t i = 0;
-                 i < source.size();
-                 ++i)
+            for (uint32_t i = 0; i <= source.size(); ++i)
             {
-                if (i == static_cast<uint32_t>(position))
-                {
-                    Append(label, value, 0.0f);
-                }
+                if (showIndoorSpeed && i == indoorPosition)
+                    Append(indoorLabel, indoorValue, 0.0f);
+
+                if (showModifier && i == static_cast<uint32_t>(position))
+                    Append(modifierLabel, modifierValue, 0.0f);
+
+                if (i == source.size())
+                    break;
 
                 const StringPair& row = source[i];
-                if (context.hasHudTotal && i == static_cast<uint32_t>(position))
+                if (showModifier && context.hasHudTotal && i == static_cast<uint32_t>(position))
                 {
                     char total[24];
                     sprintf_s(total, sizeof(total), "%d", context.hudTotal);
@@ -2514,9 +4310,6 @@ namespace
                     Append(row.s1, row.s2, row.val1);
                 }
             }
-
-            if (position == static_cast<int>(source.size()))
-                Append(label, value, 0.0f);
 
             view.stuff = storage;
             view.count = constructed;
@@ -2604,6 +4397,20 @@ namespace
         }
     }
 
+    typedef void (*HungerTooltipFn)(CharStats*, lektor<StringPair>*);
+    HungerTooltipFn HungerTooltip_Original = NULL;
+
+    void HungerTooltip_Hook(CharStats* self, lektor<StringPair>* lines)
+    {
+        ClearPendingStatTooltip();
+        HungerTooltip_Original(self, lines);
+        if (!lines || InterlockedCompareExchange(&hungerRateEnabled, 0, 0) == 0)
+            return;
+
+        // バニラの空腹速度内訳を受け取り、同じHUDツールチップへ装備倍率を1行追加する。
+        CaptureStatTooltip(self, STAT_NONE, *lines, true, NULL, true);
+    }
+
     void CaptureMainHudStatTooltip(DataPanelLine*, const lektor<StringPair>&);
 
     void PanelStatTooltip_Hook(
@@ -2653,8 +4460,15 @@ namespace
     {
         TemporaryStatTooltip temporary;
 
-        const StatTooltipContext* context =
-            activeStatTooltip;
+        const StatTooltipContext* context = activeStatTooltip;
+        StatTooltipContext directContext = {0};
+        if (!context && pendingStatTooltip.hungerRate)
+        {
+            // ゲージがパネルの中継を経由せず、直接 setup を呼ぶ場合も拾う。
+            directContext = pendingStatTooltip;
+            ClearPendingStatTooltip();
+            context = &directContext;
+        }
 
         bool built = false;
         int position = -1;
@@ -2670,14 +4484,10 @@ namespace
                             lines, static_cast<StatsEnumerated>(context->stat), context->allowAppend
                         );
 
-                    if (position >= 0)
-                    {
-                        built = temporary.Build(
-                            lines,
-                            position,
-                            *context
-                        );
-                    }
+                    if (context->hungerRate && position > static_cast<int>(context->count))
+                        position = static_cast<int>(context->count);
+
+                    built = temporary.Build(lines, position, *context);
                 }
             }
             catch (...)
@@ -2690,7 +4500,7 @@ namespace
         {
             const LONG count =
                 InterlockedIncrement(
-                    &statTooltipLogCounts[context->stat]
+                    context->hungerRate ? &hungerTooltipLogCount : &statTooltipLogCounts[context->stat]
                 );
 
             if (count <= 8 || count % 2000 == 0)
@@ -2701,8 +4511,8 @@ namespace
                     message,
                     sizeof(message),
                     _TRUNCATE,
-                    "[ESE] STATTOOLTIP stat=%d multiplier=%.4f position=%d rows=%u->%u count=%ld bonus=%.4f hudTotalWritten=%d shownTotal=%d",
-                    context->stat,
+                    "[ESE] %s stat=%d multiplier=%.4f position=%d rows=%u->%u count=%ld bonus=%.4f hudTotalWritten=%d shownTotal=%d indoorCombatSpeed=%.4f",
+                    context->hungerRate ? "HUNGER_TOOLTIP" : "STATTOOLTIP", context->stat,
                     context->multiplier,
                     position,
                     static_cast<unsigned int>(
@@ -2712,7 +4522,8 @@ namespace
                     count,
                     context->addition,
                     context->hasHudTotal && position < static_cast<int>(lines.size()) ? 1 : 0,
-                    context->hudTotal
+                    context->hudTotal,
+                    context->indoorCombatSpeed
                 );
 
                 WriteLog(message);
@@ -2825,6 +4636,12 @@ namespace
             WriteLog(
                 "[ESE] Character stat tooltips ENABLED."
             );
+            if (InterlockedCompareExchange(&hungerRateEnabled, 0, 0) != 0)
+            {
+                InstallHook("Hunger rate tooltip",
+                    KenshiLib::GetRealAddress(&CharStats::printExertionHungerMultTooltip),
+                    reinterpret_cast<void*>(&HungerTooltip_Hook), &HungerTooltip_Original);
+            }
         }
         else
         {
@@ -2878,8 +4695,48 @@ namespace
     float AssassinationHealth_Hook(const MedicalSystem* self, StatsEnumerated stat,
         bool hunger, bool wounds, bool darkness, bool robotParts, bool weather, bool gear)
     {
-        const float original = AssassinationHealth_Original(
+        float original = AssassinationHealth_Original(
             self, stat, hunger, wounds, darkness, robotParts, weather, gear);
+        // Share the existing hook. Never change world lighting or the stealth skill.
+        static __declspec(thread) bool comparing = false;
+        if (darkness && !comparing && !inspecting && self && self->stats &&
+            stat > STAT_NONE && stat < STAT_END && stat != STAT_STEALTH &&
+            IsEnabled() && _finite(original))
+        {
+            float reduction = 0.0f;
+            {
+                SharedLock guard(&cacheLock);
+                ModifierCache::const_iterator it = cache.find(self->stats);
+                if (it != cache.end()) reduction = it->second.darknessReduction;
+            }
+            if (reduction > 0.0f)
+            {
+                comparing = true;
+                const float off = AssassinationHealth_Original(
+                    self, stat, hunger, wounds, false, robotParts, weather, gear);
+                const float before = original;
+                if (_finite(off) && off > before)
+                    original = reduction >= 1.0f ? off : before + (off - before) * reduction;
+                if (self->me && self->me->isPlayerCharacter())
+                {
+                    static __declspec(thread) DWORD last[STAT_END][2] = {};
+                    DWORD& stamp = last[stat][gear ? 1 : 0];
+                    const DWORD now = GetTickCount();
+                    if (!stamp || now - stamp >= 3000)
+                    {
+                        stamp = now;
+                        char line[320];
+                        sprintf_s(line, sizeof(line),
+                            "[ESE] DARKNESS_REDUCTION stats=%p stat=%d gear=%d reduction=%.5f"
+                            " native=%.7f off=%.7f used=%.7f",
+                            static_cast<const void*>(self->stats), static_cast<int>(stat),
+                            static_cast<int>(gear), reduction, before, off, original);
+                        WriteLog(line);
+                    }
+                }
+                comparing = false;
+            }
+        }
         if (stat != STAT_ASSASSINATION || !gear ||
             !assassinationContext.actor || self != assassinationContext.actor)
             return original;
@@ -3131,6 +4988,264 @@ namespace
         return chance;
     }
 
+    // Configured critical chance: one independent roll per impact; preserve native coverage RNG.
+    struct CriticalTrace
+    {
+        LONG id;
+        Character* actor;
+        Character* target;
+        Harpoon* projectile;
+        unsigned wounds;
+        int combo;
+        const char* route;
+        bool decided, passed;
+        float chance, roll;
+    };
+    struct CriticalWound
+    {
+        const Damages* input;
+        LONG id;
+        unsigned index;
+        unsigned reads;
+        float cut, blunt, pierce, stun, resistance;
+        bool bypassCoverage;
+        bool crossbowShot;
+        float crossbowPenetration;
+        unsigned harpoonReads;
+        float nativeHarpoon, usedHarpoon;
+    };
+    __declspec(thread) CriticalTrace* criticalTrace = NULL;
+    __declspec(thread) CriticalWound* criticalWound = NULL;
+    volatile LONG criticalSerial = 0;
+    bool crossbowTraceEnabled = false;
+    volatile LONG crossbowAPLogCount = 0;
+    volatile LONG crossbowNpcLogCount = 0;
+
+    // Wound-scope only: never edit the armour item or its shared GameData.
+    float AdjustCrossbowHarpoon(const Damages* damages, float native)
+    {
+        CriticalWound* const scope = criticalWound;
+        if (!scope || scope->input != damages || !scope->crossbowShot || !_finite(native))
+            return native;
+        const float result = native * (1.0f - scope->crossbowPenetration);
+        const float used = _finite(result) ? result : native;
+        if (crossbowTraceEnabled)
+        {
+            ++scope->harpoonReads;
+            scope->nativeHarpoon = native;
+            scope->usedHarpoon = used;
+        }
+        return used;
+    }
+    bool criticalCoverageReady = false;
+    bool criticalTraceEnabled = false;
+    volatile LONG criticalRandomCounter = 0;
+    unsigned long criticalRandomSeed = 0;
+    float CriticalRoll()
+    {
+        unsigned long x = static_cast<unsigned long>(InterlockedIncrement(&criticalRandomCounter)) + criticalRandomSeed;
+        x ^= x >> 16; x *= 0x7feb352dUL;
+        x ^= x >> 15; x *= 0x846ca68bUL;
+        x ^= x >> 16;
+        return static_cast<float>(x >> 8) / 16777216.0f;
+    }
+
+    const char* CriticalItemId(const Item* item)
+    {
+        return item && item->data ? item->data->stringID.c_str() : "-";
+    }
+    void CriticalSummary(const CriticalTrace& t)
+    {
+        if (!criticalTraceEnabled || !t.id) return;
+        char line[300];
+        sprintf_s(line, sizeof(line),
+            "[ESE] CRIT_IMPACT id=%ld route=%s actor=%p target=%p combo=%d wounds=%u",
+            t.id, t.route, static_cast<void*>(t.actor), static_cast<void*>(t.target), t.combo, t.wounds);
+        WriteLog(line);
+    }
+
+    typedef void (*CriticalShootFn)(GunClass*, Character*, RootObject*, StatsEnumerated, const Ogre::Vector3&);
+    typedef bool (*CriticalShotFn)(Character*, Character*, Harpoon*, bool);
+    typedef GameData* (*CriticalWoundFn)(MedicalSystem*, bool, CutDirection, Damages&, int&,
+        RootObject*, AttackDirection::Enum&, Harpoon*);
+    CriticalShootFn criticalShootOriginal = NULL;
+    CriticalShotFn criticalShotOriginal = NULL;
+    CriticalWoundFn criticalWoundOriginal = NULL;
+
+    void CriticalShootHook(GunClass* gun, Character* actor, RootObject* target,
+        StatsEnumerated stat, const Ogre::Vector3& aim)
+    {
+        if (ProbePlayer(actor))
+        {
+            const CharStats* stats = actor->getStats();
+            const Item* held = stats ? stats->weapon.getItem() : NULL;
+            Crossbow* ranged = actor->getRangedWeapon();
+            char line[512];
+            sprintf_s(line, sizeof(line),
+                "[ESE] CRIT_FIRE actor=%p target=%p stat=%d gun=%p match=%d held=%.100s ranged=%.100s",
+                static_cast<void*>(actor), static_cast<void*>(target), static_cast<int>(stat),
+                static_cast<void*>(gun), (ranged && ranged->gunClass == gun) ? 1 : 0,
+                CriticalItemId(held), CriticalItemId(ranged));
+            WriteLog(line);
+        }
+        criticalShootOriginal(gun, actor, target, stat, aim);
+    }
+    bool CriticalShotHook(Character* target, Character* actor, Harpoon* projectile, bool intentional)
+    {
+        CriticalTrace t = { actor && target ? InterlockedIncrement(&criticalSerial) : 0,
+            actor, target, projectile, 0, -1, "shot", false, false, 0.0f, -1.0f };
+        ProbeScope<CriticalTrace> scope(criticalTrace, &t);
+        const bool result = criticalShotOriginal(target, actor, projectile, intentional);
+        CriticalSummary(t);
+        return result;
+    }
+    GameData* CriticalWoundHook(MedicalSystem* self, bool low, CutDirection area, Damages& d,
+        int& material, RootObject* source, AttackDirection::Enum& direction, Harpoon* projectile)
+    {
+        CriticalTrace* t = criticalTrace;
+        if (!t || !t->id || !t->target || &t->target->medical != self)
+        {
+            ProbeScope<CriticalWound> empty(criticalWound, NULL);
+            return criticalWoundOriginal(self, low, area, d, material, source, direction, projectile);
+        }
+        const unsigned index = ++t->wounds;
+        const float cut = d.cut, blunt = d.blunt, pierce = d.pierce, ap = d.armourPenetration;
+        const CharStats* stats = t->actor ? t->actor->getStats() : NULL;
+        const Item* held = stats ? stats->weapon.getItem() : NULL;
+        const Item* ranged = projectile && t->actor ? t->actor->getRangedWeapon() : NULL;
+        char line[768];
+        if (criticalTraceEnabled)
+        {
+            sprintf_s(line, sizeof(line),
+                "[ESE] CRIT_IN id=%ld n=%u route=%s actor=%p target=%p sourceMatch=%d projectile=%p"
+                " projectileMatch=%d held=%.100s ranged=%.100s armour=%u ap=%.5f cut=%.4f blunt=%.4f pierce=%.4f",
+                t->id, index, t->route, static_cast<void*>(t->actor), static_cast<void*>(t->target),
+                source == static_cast<RootObject*>(t->actor) ? 1 : 0, static_cast<void*>(projectile),
+                projectile == t->projectile ? 1 : 0, CriticalItemId(held), CriticalItemId(ranged),
+                static_cast<unsigned>(self->armourList.size()), ap, cut, blunt, pierce);
+            WriteLog(line);
+        }
+        const bool eligible = IsEnabled() && t->actor && source == static_cast<RootObject*>(t->actor) &&
+            projectile == t->projectile && criticalCoverageReady;
+        const bool unarmed = stats && stats->currentWeaponType == SKILL_UNARMED;
+        const bool melee = eligible && !projectile && stats &&
+            (unarmed || (held && held->data && held->data->type == WEAPON)) &&
+            (cut > 0 || blunt > 0 || pierce > 0 || d.extraStun > 0);
+        const bool shot = eligible && projectile && ranged && ranged->data && ranged->data->type == CROSSBOW && pierce > 0;
+        if (!t->decided && (melee || shot))
+        {
+            t->decided = true;
+            const Item* attackItem = melee ? (unarmed ? NULL : held) : ranged;
+            const float weaponChance = ReadCriticalChance(attackItem ? attackItem->data : NULL);
+            const float equipmentChance = GetModifiers(stats).criticalEquipmentChance;
+            t->chance = weaponChance + equipmentChance;
+            if (t->chance > 1.0f) t->chance = 1.0f;
+            if (t->chance > 0.0f && t->chance < 1.0f) t->roll = CriticalRoll();
+            t->passed = t->chance >= 1.0f || (t->chance > 0.0f && t->roll < t->chance);
+            if (criticalTraceEnabled)
+            {
+                sprintf_s(line, sizeof(line),
+                    "[ESE] CRIT_ROLL id=%ld route=%s item=%.100s chance=%.6f roll=%.6f passed=%d weaponChance=%.6f equipmentChance=%.6f unarmed=%d",
+                    t->id, t->route, CriticalItemId(attackItem), t->chance, t->roll, t->passed ? 1 : 0,
+                    weaponChance, equipmentChance, (melee && unarmed) ? 1 : 0);
+                WriteLog(line);
+            }
+        }
+        const bool forceMelee = melee && t->passed;
+        const bool forceShot = shot && t->passed;
+        const float stunBefore = d.extraStun;
+        // Qualify a personal crossbow shot separately from the existing critical chance logic.
+        // The shooter/weapon is resolved at impact, just as in the critical hit implementation.
+        const bool crossbow = crossbowShotReady && eligible && projectile && ranged &&
+            ranged->data && ranged->data->type == CROSSBOW && pierce > 0.0f &&
+            stats && stats->currentWeaponType != SKILL_TURRET && t->actor->isUsingTurret.isNull();
+        // Race damage is already handled by vanilla. Do not scale incoming damage.
+        const float configuredAP = crossbow ? ReadCrossbowArmourPenetration(ranged->data) : 0.0f;
+        const float usedAP = forceShot ? 1.0f : (crossbowHarpoonReady ? configuredAP : 0.0f);
+        if (forceMelee) d.armourPenetration = 1.0f;
+        if (criticalTraceEnabled)
+        {
+            sprintf_s(line, sizeof(line),
+                "[ESE] CRIT_FORCE id=%ld n=%u melee=%d shot=%d apBefore=%.5f apUsed=%.5f stunBefore=%.4f",
+                t->id, index, forceMelee ? 1 : 0, forceShot ? 1 : 0, ap, d.armourPenetration, stunBefore);
+            WriteLog(line);
+        }
+        CriticalWound sample = { &d, t->id, index, 0, 0, 0, 0, 0, 0, (forceMelee || forceShot),
+            crossbow, usedAP, 0, 0.0f, 0.0f };
+        ProbeScope<CriticalWound> scope(criticalWound, &sample);
+        GameData* part = criticalWoundOriginal(self, low, area, d, material, source, direction, projectile);
+        if (forceMelee) d.armourPenetration = ap;
+        if (crossbowTraceEnabled && crossbow && ((ProbePlayer(t->actor) || ProbePlayer(t->target)) ?
+            InterlockedIncrement(&crossbowAPLogCount) <= 500 :
+            (configuredAP != 0.0f &&
+             InterlockedIncrement(&crossbowNpcLogCount) <= 100)))
+        {
+            sprintf_s(line, sizeof(line),
+                "[ESE] CROSSBOW_AP id=%ld n=%u actor=%p target=%p item=%.100s"
+                " apConfigured=%.6f apUsed=%.6f critical=%d"
+                " pierceIn=%.6f harpoonReads=%u harpoonNative=%.6f harpoonUsed=%.6f"
+                " toughReads=%u preToughPierce=%.6f preToughStun=%.6f exitPierce=%.6f exitStun=%.6f",
+                t->id, index, static_cast<void*>(t->actor), static_cast<void*>(t->target),
+                CriticalItemId(ranged), configuredAP, usedAP, forceShot ? 1 : 0,
+                pierce, sample.harpoonReads, sample.nativeHarpoon, sample.usedHarpoon,
+                sample.reads, sample.pierce, sample.stun, d.pierce, d.extraStun);
+            WriteLog(line);
+        }
+        if (criticalTraceEnabled)
+        {
+            sprintf_s(line, sizeof(line),
+                "[ESE] CRIT_OUT id=%ld n=%u route=%s part=%p reads=%u preToughCut=%.4f preToughBlunt=%.4f"
+                " preToughPierce=%.4f preToughStun=%.4f toughnessResist=%.4f"
+                " exitCut=%.4f exitBlunt=%.4f exitPierce=%.4f exitStun=%.4f",
+                t->id, index, t->route, static_cast<void*>(part), sample.reads, sample.cut, sample.blunt,
+                sample.pierce, sample.stun, sample.resistance, d.cut, d.blunt, d.pierce, d.extraStun);
+            WriteLog(line);
+        }
+        return part;
+    }
+    typedef bool (*CriticalCoverageFn)(Armour*, GameData*);
+    CriticalCoverageFn criticalCoverageOriginal = NULL;
+    bool CriticalCoverageHook(Armour* armour, GameData* body)
+    {
+        const bool flesh = criticalCoverageOriginal(armour, body);
+        const bool used = flesh || (criticalWound && criticalWound->bypassCoverage);
+        if (criticalTraceEnabled && criticalWound && armour)
+        {
+            char line[420];
+            sprintf_s(line, sizeof(line),
+                "[ESE] CRIT_LAYER id=%ld n=%u item=%.100s flesh=%d usedFlesh=%d cut=%.4f blunt=%.4f harpoon=%.4f toStun=%.4f",
+                criticalWound->id, criticalWound->index, CriticalItemId(armour), flesh ? 1 : 0, used ? 1 : 0,
+                armour->cutResistance, armour->bluntResistance, armour->pierceResistance, armour->cutToStun);
+            WriteLog(line);
+        }
+        return used;
+    }
+    void InstallCriticalTrace()
+    {
+        criticalRandomSeed = GetTickCount() ^ GetCurrentProcessId();
+        // Read once at startup. Diagnostic output is opt-in for public builds.
+        char traceSetting[2] = { 0, 0 };
+        criticalTraceEnabled =
+            GetEnvironmentVariableA("ESE_CRITICAL_TRACE", traceSetting, sizeof(traceSetting)) == 1 &&
+            traceSetting[0] == '1';
+        WriteLog(criticalTraceEnabled
+            ? "[ESE] Critical hit detailed trace ENABLED."
+            : "[ESE] Critical hit detailed trace DISABLED.");
+        criticalCoverageReady = InstallHook("Critical coverage trace", KenshiLib::GetRealAddress(&Armour::didIHitFlesh),
+            reinterpret_cast<void*>(&CriticalCoverageHook), &criticalCoverageOriginal);
+        const bool woundReady = InstallHook("Critical wound trace", KenshiLib::GetRealAddress(&MedicalSystem::addWound),
+            reinterpret_cast<void*>(&CriticalWoundHook), &criticalWoundOriginal);
+        const bool shotReady = InstallHook("Critical shot trace", KenshiLib::GetRealAddress(&Character::iShotYou),
+            reinterpret_cast<void*>(&CriticalShotHook), &criticalShotOriginal);
+        crossbowShotReady = woundReady && shotReady && criticalCoverageReady;
+        WriteLog(crossbowShotReady && crossbowHarpoonReady
+            ? "[ESE] Crossbow armour penetration ENABLED."
+            : "[ESE] Crossbow armour penetration DISABLED.");
+        if (criticalTraceEnabled)
+            InstallHook("Critical fire trace", KenshiLib::GetRealAddress(&GunClass::shoot),
+                reinterpret_cast<void*>(&CriticalShootHook), &criticalShootOriginal);
+    }
+
     typedef HitMaterialType (*ImpactProbeFn)(
         Character*, CutDirection, Damages&, Character*, CombatTechniqueData*, int);
     ImpactProbeFn ImpactProbe_Original = NULL;
@@ -3143,8 +5258,12 @@ namespace
         const bool trace = id > 0 && id <= 300;
         ImpactProbe probe = {self, 0, 0};
         ProbeScope<ImpactProbe> scope(activeImpactProbe, trace ? &probe : NULL);
+        CriticalTrace t = { attacker && self ? InterlockedIncrement(&criticalSerial) : 0,
+            attacker, self, NULL, 0, combo, "melee", false, false, 0.0f, -1.0f };
+        ProbeScope<CriticalTrace> criticalScope(criticalTrace, &t);
         const HitMaterialType material =
             ImpactProbe_Original(self, direction, damage, attacker, attack, combo);
+        CriticalSummary(t);
         if (trace)
         {
             char message[256];
@@ -4374,6 +6493,9 @@ namespace
             KenshiLib::GetRealAddress(&MedicalSystem::getHealthStatModifier),
             reinterpret_cast<void*>(&AssassinationHealth_Hook),
             &AssassinationHealth_Original);
+        InterlockedExchange(&darknessReductionEnabled, health ? 1 : 0);
+        WriteLog(health ? "[ESE] Darkness penalty reduction ENABLED." :
+            "[ESE] Darkness penalty reduction DISABLED: health modifier hook failed.");
         const bool chance = InstallHook(
             "Assassination chance scope",
             KenshiLib::GetRealAddress(&Character::getStealthKOChance),
@@ -5003,6 +7125,12 @@ namespace
     __declspec(thread) DWORD woundRateLastLog = 0;
     __declspec(thread) DWORD woundRateLastLossLog = 0;
 
+    float ScaleBodyHealInput(float incoming, float multiplier)
+    {
+        const float used = incoming * multiplier;
+        return IsValidMultiplier(incoming) && _finite(used) ? used : incoming;
+    }
+
     bool WoundRatePartUpdate_Hook(WoundRatePart* part, float dt, float healFlesh,
         float healRobot, float rate, float age, float robotWear)
     {
@@ -5012,6 +7140,31 @@ namespace
                 part, dt, healFlesh, healRobot, rate, age, robotWear);
 
         CharStats* const stats = part->medical->stats;
+        const float healMultiplier = GetModifiers(stats).healRate;
+        if (healMultiplier != 1.0f)
+        {
+            // 部位更新に渡された種族・寝床等の倍率に、装備倍率だけを掛ける。
+            const float fleshBefore = healFlesh;
+            const float robotBefore = healRobot;
+            healFlesh = ScaleBodyHealInput(healFlesh, healMultiplier);
+            healRobot = ScaleBodyHealInput(healRobot, healMultiplier);
+
+            static volatile LONG samples = 0;
+            if (AllowNpcEquipmentSample(samples))
+            {
+                char message[320];
+                sprintf_s(message, sizeof(message),
+                    "[ESE] HEAL_RATE route=body stats=%p mult=%.6f"
+                    " fleshBefore=%.6f fleshUsed=%.6f robotBefore=%.6f robotUsed=%.6f",
+                    static_cast<void*>(stats), healMultiplier,
+                    fleshBefore, healFlesh, robotBefore, healRobot);
+                WriteLog(message);
+            }
+        }
+
+        if (InterlockedCompareExchange(&toughnessEffectsEnabled, 0, 0) == 0)
+            return woundRatePartUpdateOriginal(part, dt, healFlesh, healRobot, rate, age, robotWear);
+
         const float base = stats->_toughness * stats->ageMult;
         const float mult = GetToughnessEquipmentMultiplier(stats);
         const float bonus = GetModifiers(stats).flatBonus[STAT_TOUGHNESS];
@@ -5040,11 +7193,28 @@ namespace
         }
 
         const float fleshBefore = part->flesh;
+        const float stunBefore = part->fleshStun;
         const float bandagingBefore = part->bandaging;
         const bool result = woundRatePartUpdateOriginal(
             part, dt, healFlesh, healRobot, rateUsed, age, robotWear);
 
         const float delta = part->flesh - fleshBefore;
+        if ((delta > 0.0f || part->fleshStun < stunBefore) &&
+            GetModifiers(stats).healRate != 1.0f)
+        {
+            static volatile LONG samples = 0;
+            if (AllowNpcEquipmentSample(samples))
+            {
+                char healMessage[384];
+                sprintf_s(healMessage, sizeof(healMessage),
+                    "[ESE] HEAL_RATE_PART stats=%p part=%p type=%d side=%d"
+                    " dt=%.8f healFlesh=%.8f healRobot=%.8f hpGain=%.8f stunRecovered=%.8f",
+                    static_cast<void*>(stats), static_cast<void*>(part),
+                    static_cast<int>(part->whatAmI), static_cast<int>(part->side),
+                    dt, healFlesh, healRobot, delta, stunBefore - part->fleshStun);
+                WriteLog(healMessage);
+            }
+        }
         DWORD& lastLog = delta < 0.0f ? woundRateLastLossLog : woundRateLastLog;
         const DWORD now = GetTickCount();
         if (part->robotLimb || !_finite(dt) || dt <= 0.0f ||
@@ -5166,6 +7336,16 @@ namespace
         WriteLog(message);
     }
 
+    bool RefreshIndoorWeaponWeightSpeed(CharStats* stats)
+    {
+        // 命令列を照合済みの既存フックを通し、ESEの筋力補正も通常と同じ経路で反映する。
+        if (!strengthWeaponSpeedOriginal || !IsValidMultiplier(stats->weaponWeight))
+            return false;
+
+        StrengthWeaponSpeed_Hook(stats, stats->weaponWeight);
+        return true;
+    }
+
     void InstallStrengthWeaponSpeed()
     {
         const BYTE* module = reinterpret_cast<const BYTE*>(GetModuleHandleW(NULL));
@@ -5191,38 +7371,37 @@ namespace
 
     void InstallWoundRateUpdateDiagnostic()
     {
-        if (InterlockedCompareExchange(&toughnessEffectsEnabled, 0, 0) == 0)
-        {
-            WriteLog("[ESE] Toughness wound update diagnostics skipped: toughness hooks inactive.");
-            return;
-        }
-
-        const BYTE medicalCall[] = {
-            0xF3, 0x44, 0x0F, 0x11, 0x5C, 0x24, 0x20,
-            0xE8, 0xB0, 0xAE, 0x9E, 0xFF, 0x84, 0xC0
-        };
-        if (memcmp(toughnessModule + 0x651B9A, medicalCall, sizeof(medicalCall)) != 0)
-        {
-            WriteLog("[ESE] Toughness wound update diagnostics skipped: unexpected medical call.");
-            return;
-        }
+        const BYTE* const module = reinterpret_cast<const BYTE*>(GetModuleHandleW(NULL));
         const intptr_t target = KenshiLib::GetRealAddress(&WoundRatePart::update);
         const BYTE start[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81,
                                0xEC, 0x90, 0x00, 0x00, 0x00, 0x8B, 0x41, 0x08 };
-        if (target != reinterpret_cast<intptr_t>(toughnessModule + 0x64EB30) ||
+        if (!module || target != reinterpret_cast<intptr_t>(module + 0x64EB30) ||
             memcmp(reinterpret_cast<const void*>(target), start, sizeof(start)) != 0)
         {
             WriteLog("[ESE] Toughness wound update diagnostics skipped: unexpected entry.");
             return;
         }
 
-        InstallHook("Toughness wound update diagnostics", target,
-            reinterpret_cast<void*>(&WoundRatePartUpdate_Hook), &woundRatePartUpdateOriginal);
+        if (InstallHook("Wound recovery and degeneration", target,
+            reinterpret_cast<void*>(&WoundRatePartUpdate_Hook), &woundRatePartUpdateOriginal))
+        {
+            InterlockedExchange(&healRateEnabled, 1);
+        }
     }
 
     float ReadToughnessForHit(CharStats* stats, const Damages* damage)
     {
         const float resistance = ToughnessDamage_Hook(stats);
+        if (damage && criticalWound && criticalWound->input == damage &&
+            (criticalTraceEnabled || (crossbowTraceEnabled && criticalWound->crossbowShot)))
+        {
+            ++criticalWound->reads;
+            criticalWound->cut = damage->cut;
+            criticalWound->blunt = damage->blunt;
+            criticalWound->pierce = damage->pierce;
+            criticalWound->stun = damage->extraStun;
+            criticalWound->resistance = resistance;
+        }
         if (damage && stats->me && stats->me->isPlayerCharacter())
         {
             const float cut = damage->cut;
@@ -5911,28 +8090,30 @@ namespace
     LoadRobotLimbsFn LoadRobotLimbs_Original = NULL;
     RobotLimbTooltipFn RobotLimbTooltip_Original = NULL;
 
-    void RefreshAfterLimbChange(RobotLimbs* limbs, const char* source)
+    void RefreshAfterLimbChange(RobotLimbs* limbs, const char* source, float previous)
     {
         Character* const owner = limbs->character;
         if (owner && owner->medical.robotLimbs == limbs)
-            RefreshModifiers(owner, source);
+            RefreshAfterAccessoryChange(owner, source, previous);
     }
 
     void SetRobotLimb_Hook(RobotLimbs* self, RobotLimbs::Limb slot,
         LimbState state, Item* item)
     {
+        const float previous = CaptureIndoorAccessorySpeed(self->character);
         SetRobotLimb_Original(self, slot, state, item);
         // 着脱後の義肢スロットを読み直し、所有者の装備補正を更新する。
         // 元の着脱処理より先に集計すると、外した義肢をまだ装着中として拾ってしまう。
-        RefreshAfterLimbChange(self, "setRobotLimb");
+        RefreshAfterLimbChange(self, "setRobotLimb", previous);
     }
 
     void LoadRobotLimbs_Hook(RobotLimbs* self, GameData* state)
     {
+        const float previous = CaptureIndoorAccessorySpeed(self->character);
         LoadRobotLimbs_Original(self, state);
         // セーブから復元された義肢を読み直し、所有者の装備補正を更新する。
         // ロード前のスロットには保存内容が反映されていないため、復元後に集計する。
-        RefreshAfterLimbChange(self, "loadRobotLimbs");
+        RefreshAfterLimbChange(self, "loadRobotLimbs", previous);
     }
 
     void RobotLimbTooltip_Hook(RobotLimbItem* self, TooltipLines& lines)
@@ -7080,6 +9261,374 @@ namespace
             1.0f, &skillLogCount, bonus);
     }
 
+    const BYTE acidRainTotalOriginal[] = {
+        0x8B,0xF7,                          // mov esi, edi
+        0x41,0x39,0xBD,0x98,0x01,0x00,0x00  // cmp [r13+198h], edi
+    };
+
+    const BYTE acidRainSumTail[] = {
+        0xF3,0x44,0x0F,0x58,0xC0,0x41,0xFF,0xC1,
+        0x49,0x83,0xC2,0x08,0x45,0x3B,0xCB,0x72,0x85
+    };
+
+    bool MatchesWeatherCode(const BYTE* address, const BYTE* expected, size_t length)
+    {
+        return IsReadableExecutableRange(address, length) &&
+            memcmp(address, expected, length) == 0;
+    }
+
+    // 合算、酸効果の検索、後続の被害・表示経路をそれぞれ照合する。
+    bool MatchesAcidRainTotalSite(const BYTE* site)
+    {
+        const BYTE acidSelector[] = {0x83,0x78,0x18,0x02,0x7D,0x06};
+        const BYTE next[] = {0x0F,0x86,0x48,0x01,0x00,0x00};
+        const BYTE damageRead[] = {0x41,0x0F,0x28,0xC0,0xF3,0x41,0x0F,0x59,0xC1};
+        const BYTE displayRead[] = {0x41,0x0F,0x28,0xC0,0xF3,0x0F,0x59,0x05};
+        return MatchesWeatherCode(site, acidRainTotalOriginal, sizeof(acidRainTotalOriginal)) &&
+            MatchesWeatherCode(site - sizeof(acidRainSumTail), acidRainSumTail, sizeof(acidRainSumTail)) &&
+            MatchesWeatherCode(site - 0x5D, acidSelector, sizeof(acidSelector)) &&
+            MatchesWeatherCode(site + sizeof(acidRainTotalOriginal), next, sizeof(next)) &&
+            MatchesWeatherCode(site + 0x7A, damageRead, sizeof(damageRead)) &&
+            MatchesWeatherCode(site + 0x190, displayRead, sizeof(displayRead));
+    }
+
+    void LogAcidRainCode(const char* label, const BYTE* image, const BYTE* address)
+    {
+        char bytes[3 * 32 + 1] = "";
+        if (IsReadableExecutableRange(address, 32))
+        {
+            for (size_t i = 0; i < 32; ++i)
+                sprintf_s(bytes + i * 3, sizeof(bytes) - i * 3, "%02X ", address[i]);
+        }
+
+        char message[240];
+        sprintf_s(message, sizeof(message), "[ESE] Acid rain runtime code %s rva=0x%IX bytes=%s",
+            label, static_cast<size_t>(reinterpret_cast<ULONG_PTR>(address) -
+                reinterpret_cast<ULONG_PTR>(image)), bytes[0] ? bytes : "unreadable");
+        WriteLog(message);
+    }
+
+    template<size_t Span, size_t CodeSize>
+    bool WriteNativeWeatherRelay(BYTE* site, const BYTE (&original)[Span], const BYTE (&code)[CodeSize])
+    {
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        const ULONG_PTR step = info.dwAllocationGranularity;
+        const ULONG_PTR aligned = reinterpret_cast<ULONG_PTR>(site) & ~(step - 1);
+        unsigned char* relay = NULL;
+        for (ULONG_PTR offset = step; offset <= 0x40000000; offset += step)
+        {
+            relay = static_cast<unsigned char*>(VirtualAlloc(
+                reinterpret_cast<void*>(aligned + offset), sizeof(code),
+                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            if (relay)
+                break;
+        }
+        if (!relay)
+        {
+            WriteLog("[ESE] Weather native total: relay allocation failed.");
+            return false;
+        }
+
+        memcpy(relay, code, sizeof(code));
+        DWORD prior;
+        if (!VirtualProtect(relay, sizeof(code), PAGE_EXECUTE_READ, &prior) ||
+            !FlushInstructionCache(GetCurrentProcess(), relay, sizeof(code)) ||
+            !VirtualProtect(site, sizeof(original), PAGE_EXECUTE_READWRITE, &prior))
+        {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            WriteLog("[ESE] Weather native total: could not prepare patch.");
+            return false;
+        }
+
+        const LONG displacement = static_cast<LONG>(
+            reinterpret_cast<LONG_PTR>(relay) - reinterpret_cast<LONG_PTR>(site + 5));
+        unsigned char replacement[Span];
+        memset(replacement, 0x90, Span);
+        replacement[0] = 0xE8;
+        memcpy(replacement + 1, &displacement, sizeof(displacement));
+        memcpy(site, replacement, sizeof(replacement));
+        const BOOL flushed = FlushInstructionCache(GetCurrentProcess(), site, sizeof(replacement));
+        if (!flushed)
+        {
+            memcpy(site, original, sizeof(original));
+            FlushInstructionCache(GetCurrentProcess(), site, sizeof(original));
+        }
+
+        DWORD ignored;
+        VirtualProtect(site, sizeof(original), prior, &ignored);
+        if (!flushed)
+        {
+            VirtualFree(relay, 0, MEM_RELEASE);
+            WriteLog("[ESE] Weather native total: patch reverted after flush failure.");
+            return false;
+        }
+        return true;
+    }
+
+    bool InstallCrossbowHarpoonTotal()
+    {
+        const BYTE* const image = reinterpret_cast<const BYTE*>(GetModuleHandleW(NULL));
+        const BYTE* const entry = reinterpret_cast<const BYTE*>(
+            KenshiLib::GetRealAddress(&MedicalSystem::addWound));
+        // Exact instruction sequence from the user's Kenshi executable:
+        // load incoming pierce, subtract total harpoon, store and clamp.
+        const BYTE original[] = {0xF3,0x41,0x0F,0x10,0x4F,0x08,0x0F,0x28,0xC1};
+        const BYTE following[] = {
+            0xF3,0x0F,0x5C,0xC7,0xF3,0x41,0x0F,0x11,0x47,0x08,
+            0x44,0x0F,0x2F,0xD0,0x76,0x0B,0xF3,0x0F,0x58,0xC7,
+            0x0F,0x28,0xF8,0x41,0x89,0x77,0x08,
+            0xF3,0x41,0x0F,0x5C,0x4F,0x08,0xF3,0x0F,0x59,0xCA
+        };
+        const BYTE accumulation[] = {0xF3,0x0F,0x58,0xBB,0x30,0x02,0x00,0x00};
+        if (!image || !entry || !IsReadableExecutableRange(entry, 1))
+        {
+            WriteLog("[ESE] Crossbow harpoon total skipped: runtime function unresolved.");
+            return false;
+        }
+        const BYTE* candidate = NULL;
+        for (size_t offset = 0x100; offset < 0x900; ++offset)
+        {
+            const BYTE* site = entry + offset;
+            if (!MatchesWeatherCode(site, original, sizeof(original)) ||
+                !MatchesWeatherCode(site + sizeof(original), following, sizeof(following)))
+                continue;
+            // Require the unique matching armour accumulation in the same function.
+            unsigned matches = 0;
+            const size_t start = offset > 0x280 ? offset - 0x280 : 0;
+            for (size_t i = start; i < offset; ++i)
+                if (MatchesWeatherCode(entry + i, accumulation, sizeof(accumulation))) ++matches;
+            if (matches != 1) continue;
+            if (candidate)
+            {
+                WriteLog("[ESE] Crossbow harpoon total skipped: multiple runtime matches.");
+                return false;
+            }
+            candidate = site;
+        }
+        if (!candidate)
+        {
+            WriteLog("[ESE] Crossbow harpoon total skipped: no matching runtime instructions.");
+            // Capture the actual in-memory body for the next diagnostic pass, not file-offset guesses.
+            for (size_t offset = 0; crossbowTraceEnabled && offset < 0x900; offset += 32)
+            {
+                if (!IsReadableExecutableRange(entry + offset, 32)) break;
+                char bytes[3 * 32 + 1] = "";
+                for (size_t i = 0; i < 32; ++i)
+                    sprintf_s(bytes + i * 3, sizeof(bytes) - i * 3, "%02X ", entry[offset + i]);
+                char message[200];
+                sprintf_s(message, sizeof(message), "[ESE] CROSSBOW_NATIVE_BYTES rva=0x%IX bytes=%s",
+                    static_cast<size_t>(entry + offset - image), bytes);
+                WriteLog(message);
+            }
+            return false;
+        }
+
+        // Save volatile integer and SIMD registers plus flags; the only changed value
+        // is XMM7 (the total harpoon resistance). Original two instructions are replayed.
+        BYTE code[] = {
+            0x9C,0x50,0x51,0x52,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,
+            0x48,0x81,0xEC,0x88,0x00,0x00,0x00,0x0F,0x29,0x44,0x24,0x20,
+            0x0F,0x29,0x4C,0x24,0x30,0x0F,0x29,0x54,0x24,0x40,0x0F,0x29,
+            0x5C,0x24,0x50,0x0F,0x29,0x64,0x24,0x60,0x0F,0x29,0x6C,0x24,
+            0x70,0x4C,0x89,0xF9,0x0F,0x28,0xCF,0x48,0xB8,0x00,0x00,0x00,
+            0x00,0x00,0x00,0x00,0x00,0xFF,0xD0,0xF3,0x0F,0x10,0xF8,0x0F,
+            0x28,0x44,0x24,0x20,0x0F,0x28,0x4C,0x24,0x30,0x0F,0x28,0x54,
+            0x24,0x40,0x0F,0x28,0x5C,0x24,0x50,0x0F,0x28,0x64,0x24,0x60,
+            0x0F,0x28,0x6C,0x24,0x70,0x48,0x81,0xC4,0x88,0x00,0x00,0x00,
+            0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58,0x5A,0x59,0x58,0x9D,
+            0xF3,0x41,0x0F,0x10,0x4F,0x08,0x0F,0x28,0xC1,0xC3,
+        };
+        const ULONG_PTR callback = reinterpret_cast<ULONG_PTR>(&AdjustCrossbowHarpoon);
+        memcpy(code + 57, &callback, sizeof(callback));
+        if (!WriteNativeWeatherRelay(const_cast<BYTE*>(candidate), original, code))
+        {
+            WriteLog("[ESE] Crossbow harpoon total skipped: relay installation failed.");
+            return false;
+        }
+        char message[192];
+        sprintf_s(message, sizeof(message),
+            "[ESE] Crossbow harpoon total installed successfully. entryRva=0x%IX siteRva=0x%IX",
+            static_cast<size_t>(entry - image), static_cast<size_t>(candidate - image));
+        WriteLog(message);
+        return true;
+    }
+
+    bool InstallAcidRainProtectionTotal()
+    {
+        const BYTE* const image = reinterpret_cast<const BYTE*>(GetModuleHandleW(NULL));
+        const BYTE* const entry = reinterpret_cast<const BYTE*>(
+            KenshiLib::GetRealAddress(&MedicalSystem::gettingAcidRain));
+        if (!image || !entry || !IsReadableExecutableRange(entry, 1))
+        {
+            WriteLog("[ESE] Acid rain native total skipped: runtime function unresolved.");
+            return false;
+        }
+
+        // SDK が解決した実行中の関数を起点に、既知の関数内にある候補だけを探す。
+        const BYTE* candidate = entry + 0x10D;
+        if (!MatchesAcidRainTotalSite(candidate))
+        {
+            candidate = NULL;
+            for (size_t offset = 0x5D; offset < 0x680; ++offset)
+            {
+                if (!MatchesAcidRainTotalSite(entry + offset))
+                    continue;
+
+                if (candidate)
+                {
+                    WriteLog("[ESE] Acid rain native total skipped: multiple runtime matches.");
+                    return false;
+                }
+                candidate = entry + offset;
+            }
+        }
+        if (!candidate)
+        {
+            LogAcidRainCode("expected-total", image, entry + 0x10D);
+            LogAcidRainCode("file-total", image, image + 0x6473CD);
+            for (size_t offset = 0; offset < 0x400; offset += 32)
+            {
+                if (!IsReadableExecutableRange(entry + offset, 32))
+                    break;
+                LogAcidRainCode("body", image, entry + offset);
+            }
+            WriteLog("[ESE] Acid rain native total skipped: no matching runtime instructions.");
+            return false;
+        }
+
+        BYTE* const site = const_cast<BYTE*>(candidate);
+        const BYTE (&original)[sizeof(acidRainTotalOriginal)] = acidRainTotalOriginal;
+
+        // 呼び出し用の領域を確保し、合計だけを XMM8 へ戻して元の比較命令を実行する。
+        unsigned char code[] = {
+            0x48,0x83,0xEC,0x28,                // sub rsp, 28h
+            0x49,0x8B,0xCD,                     // mov rcx, r13
+            0x41,0x0F,0x28,0xC8,                // movaps xmm1, xmm8
+            0x48,0xB8,0,0,0,0,0,0,0,0,         // mov rax, コールバック
+            0xFF,0xD0,                          // call rax
+            0x48,0x83,0xC4,0x28,                // add rsp, 28h
+            0x44,0x0F,0x28,0xC0,                // movaps xmm8, xmm0
+            0x8B,0xF7,                          // mov esi, edi
+            0x41,0x39,0xBD,0x98,0x01,0x00,0x00,// cmp [r13+198h], edi
+            0xC3                               // ret
+        };
+        const ULONG_PTR callback = reinterpret_cast<ULONG_PTR>(&CombineAcidRainProtection);
+        memcpy(code + 13, &callback, sizeof(callback));
+
+        if (!WriteNativeWeatherRelay(site, original, code))
+            return false;
+
+        char message[200];
+        const ULONG_PTR base = reinterpret_cast<ULONG_PTR>(image);
+        sprintf_s(message, sizeof(message),
+            "[ESE] Acid rain native total installed successfully. entryRva=0x%IX siteRva=0x%IX",
+            static_cast<size_t>(reinterpret_cast<ULONG_PTR>(entry) - base),
+            static_cast<size_t>(reinterpret_cast<ULONG_PTR>(site) - base));
+        WriteLog(message);
+        return true;
+    }
+
+    template<bool Burning>
+    bool MatchesBurningOrGasTotalSite(const BYTE* site)
+    {
+        const BYTE selector[] = {0x83,0x78,0x18,Burning ? 0x03 : 0x04,0x7D,0x06};
+        const BYTE burningTail[] = {
+            0xF3,0x0F,0x58,0xF8,0x41,0xFF,0xC1,0x49,0x83,0xC2,0x08,0x45,0x3B,0xCB,0x72,0x8D
+        };
+        const BYTE gasTail[] = {
+            0xF3,0x44,0x0F,0x58,0xC0,0x41,0xFF,0xC1,0x49,0x83,0xC2,0x08,0x45,0x3B,0xCB,0x72,0x8C
+        };
+        const BYTE burningDisplay[] = {0x0F,0x28,0xC7,0xF3,0x0F,0x59,0x05};
+        const BYTE gasDisplay[] = {0x41,0x0F,0x28,0xC0,0xF3,0x0F,0x59,0x05};
+        const BYTE burningDamage[] = {0xF3,0x44,0x0F,0x5C,0xC0,0x41,0x0F,0x2F,0xF0,0x0F,0x83};
+        const BYTE gasDamage[] = {0xF3,0x0F,0x5C,0xF8,0x0F,0x2F,0xF7,0x0F,0x83};
+        const BYTE multiply[] = {0x41,0x0F,0x28,0xC0,0xF3,0x0F,0x59,0xC7};
+        return MatchesWeatherCode(site, multiply, sizeof(multiply)) &&
+            MatchesWeatherCode(site - (Burning ? 0x5C : 0x5D), selector, sizeof(selector)) &&
+            (Burning ?
+                MatchesWeatherCode(site - sizeof(burningTail), burningTail, sizeof(burningTail)) &&
+                MatchesWeatherCode(site + 8, burningDamage, sizeof(burningDamage)) &&
+                MatchesWeatherCode(site + 0x171, burningDisplay, sizeof(burningDisplay)) :
+                MatchesWeatherCode(site - sizeof(gasTail), gasTail, sizeof(gasTail)) &&
+                MatchesWeatherCode(site + 8, gasDamage, sizeof(gasDamage)) &&
+                MatchesWeatherCode(site + 0x12C, gasDisplay, sizeof(gasDisplay)));
+    }
+
+    template<bool Burning>
+    bool InstallBurningOrGasProtectionTotal()
+    {
+        const char* const label = Burning ? "Burning" : "Gas";
+        const BYTE* const image = reinterpret_cast<const BYTE*>(GetModuleHandleW(NULL));
+        const BYTE* const entry = reinterpret_cast<const BYTE*>(Burning ?
+            KenshiLib::GetRealAddress(&MedicalSystem::gettingBurnt) :
+            KenshiLib::GetRealAddress(&MedicalSystem::gettingGassed));
+        char message[200];
+        if (!image || !entry || !IsReadableExecutableRange(entry, 1))
+        {
+            sprintf_s(message, sizeof(message), "[ESE] %s native total skipped: runtime function unresolved.", label);
+            WriteLog(message);
+            return false;
+        }
+
+        const BYTE* candidate = NULL;
+        for (size_t offset = 0x5D; offset < 0x200; ++offset)
+        {
+            if (!MatchesBurningOrGasTotalSite<Burning>(entry + offset))
+                continue;
+            if (candidate)
+            {
+                sprintf_s(message, sizeof(message), "[ESE] %s native total skipped: multiple runtime matches.", label);
+                WriteLog(message);
+                return false;
+            }
+            candidate = entry + offset;
+        }
+        if (!candidate)
+        {
+            sprintf_s(message, sizeof(message), "[ESE] %s native total skipped: no matching runtime instructions.", label);
+            WriteLog(message);
+            return false;
+        }
+
+        const BYTE original[] = {0x41,0x0F,0x28,0xC0,0xF3,0x0F,0x59,0xC7};
+        // 火傷は RSI と XMM7、ガスは RBX と XMM8 が MedicalSystem と保護合計。
+        BYTE code[] = {
+            0x48,0x83,0xEC,0x28,          // sub rsp, 28h
+            0x48,0x8B,0xCE,               // mov rcx, rsi（ガスでは rbx）
+            0x40,0x0F,0x28,0xCF,          // movaps xmm1, xmm7（ガスでは xmm8）
+            0x48,0xB8,0,0,0,0,0,0,0,0,   // mov rax, callback
+            0xFF,0xD0,                    // call rax
+            0x48,0x83,0xC4,0x28,          // add rsp, 28h
+            0x40,0x0F,0x28,0xF8,          // movaps xmm7, xmm0（ガスでは xmm8）
+            0x41,0x0F,0x28,0xC0,          // movaps xmm0, xmm8
+            0xF3,0x0F,0x59,0xC7,          // mulss xmm0, xmm7
+            0xC3
+        };
+        if (!Burning)
+        {
+            code[6] = 0xCB;
+            code[7] = 0x41;
+            code[10] = 0xC8;
+            code[27] = 0x44;
+            code[30] = 0xC0;
+        }
+        const ULONG_PTR callback = reinterpret_cast<ULONG_PTR>(Burning ?
+            &CombineBurningProtection : &CombineGasProtection);
+        memcpy(code + 13, &callback, sizeof(callback));
+
+        if (!WriteNativeWeatherRelay(const_cast<BYTE*>(candidate), original, code))
+            return false;
+
+        const ULONG_PTR base = reinterpret_cast<ULONG_PTR>(image);
+        sprintf_s(message, sizeof(message),
+            "[ESE] %s native total installed successfully. entryRva=0x%IX siteRva=0x%IX", label,
+            static_cast<size_t>(reinterpret_cast<ULONG_PTR>(entry) - base),
+            static_cast<size_t>(reinterpret_cast<ULONG_PTR>(candidate) - base));
+        WriteLog(message);
+        return true;
+    }
+
     void InstallAssassinationBonusInput()
     {
         unsigned char* const image = reinterpret_cast<unsigned char*>(GetModuleHandleW(NULL));
@@ -7985,7 +10534,12 @@ namespace
 __declspec(dllexport) void startPlugin()
 {
     InstallFencingDiagnostics();
-    WriteLog("[ESE] EquipmentStatExtension v0.0.106-TooltipStatOrder");
+    WriteLog("[ESE] EquipmentStatExtension v0.0.147-CrossbowArmourPenetrationRelease");
+    char crossbowTraceSetting[2] = { 0, 0 };
+    crossbowTraceEnabled = GetEnvironmentVariableA("ESE_CROSSBOW_TRACE",
+        crossbowTraceSetting, sizeof(crossbowTraceSetting)) == 1 && crossbowTraceSetting[0] == '1';
+    WriteLog(crossbowTraceEnabled ? "[ESE] Crossbow armour penetration trace ENABLED." :
+        "[ESE] Crossbow armour penetration trace DISABLED.");
     darkUiFromConfig = ReadDarkUiFromConfig();
     InstallComaThresholdDiagnostics();
     InstallKOTimerDiagnostics();
@@ -8062,6 +10616,56 @@ __declspec(dllexport) void startPlugin()
     {
         InterlockedExchange(&enabled, 1);
         WriteLog("[ESE] Equipment modifiers ENABLED.");
+        nativeBurningTotal = InstallBurningOrGasProtectionTotal<true>();
+        nativeGasTotal = InstallBurningOrGasProtectionTotal<false>();
+        if (InstallHook("Weather protection getter",
+            KenshiLib::GetRealAddress(&CharStats::getWeatherProtection),
+            reinterpret_cast<void*>(&WeatherProtection_Hook), &WeatherProtection_Original))
+        {
+            InstallHook("Weather update diagnostics",
+                KenshiLib::GetRealAddress(&Character::_NV_weatherUpdate),
+                reinterpret_cast<void*>(&WeatherUpdate_Hook), &WeatherUpdate_Original);
+            InstallHook("Weather medical display",
+                KenshiLib::GetRealAddress(&MedicalSystem::getMedicalGUIData),
+                reinterpret_cast<void*>(&WeatherMedicalGui_Hook), &WeatherMedicalGui_Original);
+            InstallHook("Weather armour getter diagnostics",
+                KenshiLib::GetRealAddress(&Armour::getWeatherProtection_simple),
+                reinterpret_cast<void*>(&ArmourWeatherProtection_Hook), &ArmourWeatherProtection_Original);
+            InstallHook("Weather burning exposure",
+                KenshiLib::GetRealAddress(&MedicalSystem::gettingBurnt),
+                reinterpret_cast<void*>(&WeatherBurning_Hook), &WeatherBurning_Original);
+            InstallHook("Weather duststorm exposure",
+                KenshiLib::GetRealAddress(&MedicalSystem::gettingWindyface),
+                reinterpret_cast<void*>(&WeatherDuststorm_Hook), &WeatherDuststorm_Original);
+            InstallHook("Weather gas exposure",
+                KenshiLib::GetRealAddress(&MedicalSystem::gettingGassed),
+                reinterpret_cast<void*>(&WeatherGas_Hook), &WeatherGas_Original);
+        }
+        if (InstallAcidRainProtectionTotal())
+            InstallHook("Weather acid rain exposure",
+                KenshiLib::GetRealAddress(&MedicalSystem::gettingAcidRain),
+                reinterpret_cast<void*>(&WeatherAcidRain_Hook), &WeatherAcidRain_Original);
+        if (InstallHook("Hunger rate",
+            KenshiLib::GetRealAddress(&CharStats::calculateHungerMult),
+            reinterpret_cast<void*>(&HungerRate_Hook), &HungerRate_Original))
+        {
+            InterlockedExchange(&hungerRateEnabled, 1);
+            WriteLog(InstallHungerGaugeRecovery()
+                ? "[ESE] Hunger gauge recovery hook installed successfully."
+                : "[ESE] Hunger gauge recovery hook unavailable.");
+        }
+
+        InstallBloodHealRate();
+
+        if (InstallHook("Indoor combat speed",
+            KenshiLib::GetRealAddress(&Character::_NV_notifyIndoors),
+            reinterpret_cast<void*>(&NotifyIndoors_Hook), &NotifyIndoors_Original))
+        {
+            InterlockedExchange(&indoorCombatSpeedEnabled, 1);
+            InstallHook("Indoor combat speed exit update",
+                KenshiLib::GetRealAddress(&Character::_NV_update),
+                reinterpret_cast<void*>(&IndoorCharacterUpdate_Hook), &IndoorCharacterUpdate_Original);
+        }
         InstallTooltipHooks();
         InstallStatTooltipHooks();
         InstallAccessoryHooks();
@@ -8089,6 +10693,9 @@ __declspec(dllexport) void startPlugin()
         InstallMeleeHudHooks();
         InstallDodgeChanceHook();
         InstallDecisionAndWorkProbes();
+        // Install before detouring addWound so the exact native code can be validated.
+        crossbowHarpoonReady = InstallCrossbowHarpoonTotal();
+        InstallCriticalTrace();
         InstallAttackOutcomeHook();
         InstallMartialArtsHook();
         InstallHook(
