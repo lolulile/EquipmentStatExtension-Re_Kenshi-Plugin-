@@ -1,0 +1,9 @@
+* text=auto
+*.md text eol=lf
+*.json text eol=lf
+*.ps1 text eol=lf
+*.mod binary
+*.zip binary
+# Keep existing MSVC project bytes
+*.vcxproj -text
+*.cpp -text

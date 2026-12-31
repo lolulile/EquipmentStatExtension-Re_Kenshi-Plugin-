@@ -1,0 +1,41 @@
+# Build outputs and local Meitou dependencies
+[Bb]in/
+[Oo]bj/
+/artifacts/
+/lib/
+*.dll
+*.exe
+*.pdb
+*.zip
+*.nupkg
+*.log
+TestResults/
+
+# Local settings and tools
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.env
+.env.*
+.DS_Store
+Thumbs.db
+# MSVC intermediate and output files
+[Dd]ebug/
+[Rr]elease/
+x64/
+Win32/
+ipch/
+*.obj
+*.lib
+*.exp
+*.ilk
+*.idb
+*.pch
+*.tlog
+*.VC.db
+*.opensdf
+*.sdf
