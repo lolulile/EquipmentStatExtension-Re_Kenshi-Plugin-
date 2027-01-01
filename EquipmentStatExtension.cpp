@@ -11,6 +11,9 @@
 #include <kenshi/gui/MainBarGUI.h>
 #include <kenshi/gui/ForgottenGUI.h>
 #include <mygui/MyGUI_TextBox.h>
+#include <mygui/MyGUI_TabControl.h>
+#include <mygui/MyGUI_TabItem.h>
+#include <kenshi/gui/OptionsWindow.h>
 #include <cstdlib>
 #include <intrin.h>
 #include <string.h>
@@ -52,6 +55,7 @@
 #include <kenshi/ModInfo.h>
 #include <kenshi/GameWorld.h>
 #include <kenshi/Globals.h>
+#include <kenshi/Kenshi.h>
 #include <new>
 #include <kenshi/LocaleInfo.h>
 
@@ -2757,6 +2761,22 @@ namespace
                !right.empty();
     }
 
+    // StringPair has no owner field. Only mark our own zero-valued UI rows.
+    // IEEE negative zero compares equal to zero, survives row copies and adds
+    // no text or colour tags. Never mark game records or original game rows.
+    void MarkEseTooltipRow(StringPair& row)
+    {
+        const unsigned int bits = 0x80000000u;
+        memcpy(&row.val1, &bits, sizeof(bits));
+    }
+
+    bool IsMarkedEseRow(const StringPair& row)
+    {
+        unsigned int bits = 0;
+        memcpy(&bits, &row.val1, sizeof(bits));
+        return bits == 0x80000000u;
+    }
+
     bool HasTooltipRow(
         const TooltipLines& lines,
         const std::string& label
@@ -2769,6 +2789,15 @@ namespace
 
             if (current == label ||
                 current == "-" + label)
+                return true;
+
+            // Hidden ESE captions still carry the leading dash. Do not treat
+            // an ordinary vanilla row with the same label and value as ESE.
+            if (current.size() > 1 && current[0] == '-' &&
+                label.size() == current.size() + 5 &&
+                label.compare(label.size() - 6, 6, " (ESE)") == 0 &&
+                current.compare(1, std::string::npos, label, 0, label.size() - 6) == 0 &&
+                IsMarkedEseRow(lines[i]))
                 return true;
         }
 
@@ -2931,13 +2960,119 @@ namespace
         return darkUiFromConfig;
     }
 
-    std::string FormatEquipmentModifier(float multiplier, float addition, bool lightBackground,
+    namespace EseOptions
+    {
+        bool UseCustomColors();
+    }
+
+    // Main / Secondary / Bad / Good: Kenshi GUI colour table, also used by
+    // Lucius's KEP (kep-core/src/kep.cpp, GUIColor::init). Never write to it.
+    namespace EsePalette
+    {
+        size_t TableRva(const std::string& version, int platform)
+        {
+            if (platform == KenshiLib::BinaryVersion::STEAM)
+            {
+                if (version == "1.0.65") return 0x01F48238;
+                if (version == "1.0.68") return 0x01F49248;
+            }
+            if (platform == KenshiLib::BinaryVersion::GOG)
+            {
+                if (version == "1.0.65") return 0x01F46248;
+                if (version == "1.0.68") return 0x01F48248;
+            }
+            return 0;
+        }
+
+        const BYTE* table = NULL;
+        volatile LONG lastMode = 0;
+
+        void Init()
+        {
+            try
+            {
+                KenshiLib::BinaryVersion info = KenshiLib::GetKenshiVersion();
+                const size_t rva = TableRva(info.GetVersion(), info.GetPlatform());
+                const BYTE* base = reinterpret_cast<const BYTE*>(GetModuleHandleW(NULL));
+                if (base && rva) table = base + rva;
+            }
+            catch (...) { table = NULL; }
+        }
+
+        // The x64 game uses 32-byte MSVC strings spaced 0x28 bytes apart.
+        // Read a local snapshot, not a C++ object with foreign ownership.
+        bool CopyBytes(const void* src, void* dest, size_t count)
+        {
+            SIZE_T actual = 0;
+            return src && ReadProcessMemory(GetCurrentProcess(), src, dest, count, &actual)
+                && actual == count;
+        }
+
+        bool Decode(const BYTE* slot, char* out)
+        {
+            size_t length = 0, capacity = 0;
+            memcpy(&length, slot + 16, sizeof(length));
+            memcpy(&capacity, slot + 24, sizeof(capacity));
+            if (length != 7 || capacity < 15 || capacity > 4096) return false;
+            if (capacity == 15)
+                memcpy(out, slot, 8);
+            else
+            {
+                const char* data = NULL;
+                memcpy(&data, slot, sizeof(data));
+                if (!CopyBytes(data, out, 8)) return false;
+            }
+            if (out[0] != '#' || out[7] != 0) return false;
+            for (size_t i = 1; i < 7; ++i)
+                if (!IsHexDigit(out[i])) return false;
+            return true;
+        }
+
+        struct Colors
+        {
+            char mainInk[8], secondaryInk[8], goodInk[8], badInk[8];
+            bool native;
+            bool light;
+
+            explicit Colors(bool lightBackground) : native(false), light(lightBackground)
+            {
+                const bool custom = EseOptions::UseCustomColors();
+                if (!custom && table)
+                {
+                    BYTE snapshot[0xC8 + 32];
+                    native = CopyBytes(table, snapshot, sizeof(snapshot)) &&
+                        Decode(snapshot, mainInk) && Decode(snapshot + 0x28, secondaryInk) &&
+                        Decode(snapshot + 0x78, badInk) && Decode(snapshot + 0xC8, goodInk);
+                }
+                const LONG mode = custom ? 1 : (native ? 2 : 3);
+                if (InterlockedExchange(&lastMode, mode) == mode) return;
+                if (native)
+                {
+                    char msg[160];
+                    sprintf_s(msg, sizeof(msg), "[ESE] PALETTE GAME Main=%s Secondary=%s Good=%s Bad=%s",
+                        mainInk, secondaryInk, goodInk, badInk);
+                    WriteLog(msg);
+                }
+                else WriteLog(custom ? "[ESE] PALETTE ESE" :
+                    "[ESE] PALETTE FALLBACK game colours unavailable, using ESE.");
+            }
+
+            const char* Good() const { return native ? goodInk : (light ? "#12340D" : "#a8b774"); }
+            const char* Bad() const { return native ? badInk : (light ? "#580D18" : "#d95353"); }
+            const char* Heading() const { return native ? mainInk : ""; }
+            const char* Label(bool backpack) const
+            {
+                return native ? (backpack ? mainInk : secondaryInk) : "";
+            }
+        };
+    }
+
+    std::string FormatEquipmentModifier(float multiplier, float addition, const EsePalette::Colors& ink,
                                         bool lowerMultiplierIsBetter = false)
     {
         char value[128];
-        // 装備ツールチップでは、バニラの明るい背景に濃い色を使う。
-        const char* buffColour = lightBackground ? "#12340D" : "#a8b774";
-        const char* debuffColour = lightBackground ? "#580D18" : "#d95353";
+        const char* buffColour = ink.Good();
+        const char* debuffColour = ink.Bad();
         const bool beneficial = lowerMultiplierIsBetter ? multiplier < 1.0f : multiplier > 1.0f;
         const char* multColour = beneficial ? buffColour : debuffColour;
         const char* addColour = addition > 0.0f ? buffColour : debuffColour;
@@ -2956,7 +3091,7 @@ namespace
     bool InsertTooltipMultiplier(
         TooltipLines& lines,
         size_t& position,
-        bool lightBackground,
+        const EsePalette::Colors& ink,
         const std::string& label,
         float multiplier,
         float addition = 0.0f,
@@ -2971,7 +3106,7 @@ namespace
         if (HasTooltipRow(lines, label))
             return false;
 
-        const std::string value = FormatEquipmentModifier(multiplier, addition, lightBackground,
+        const std::string value = FormatEquipmentModifier(multiplier, addition, ink,
             lowerMultiplierIsBetter);
 
         StringPair row(
@@ -3160,10 +3295,11 @@ namespace
         return value;
     }
 
-    size_t FindNativeWeatherTooltipRow(const TooltipLines& lines, const std::string& name)
+    size_t FindNativeWeatherTooltipRow(const TooltipLines& lines, const std::string& name, bool isArmour)
     {
         for (size_t i = 0; i < lines.size(); ++i)
         {
+            if (!isArmour && !IsMarkedEseRow(lines[i])) continue;
             const std::string caption = StripTooltipColour(lines[i].s1);
             if ((caption == name || caption == "-" + name || caption == "- " + name) &&
                 StripTooltipColour(lines[i].s2).find('%') != std::string::npos)
@@ -3173,7 +3309,7 @@ namespace
     }
 
     size_t InsertWeatherTooltipSection(TooltipLines& lines, size_t position,
-                                       TooltipLanguage language, bool isArmour, bool lightBackground,
+                                       TooltipLanguage language, bool isArmour, const EsePalette::Colors& ink,
                                        const bool* configured, const float* fractions)
     {
         const size_t missing = lines.size();
@@ -3186,7 +3322,7 @@ namespace
         for (size_t field = 0; field < weatherProtectionFieldCount; ++field)
         {
             names[field] = WeatherTooltipName(language, field);
-            nativeRows[field] = isArmour ? FindNativeWeatherTooltipRow(lines, names[field]) : missing;
+            nativeRows[field] = FindNativeWeatherTooltipRow(lines, names[field], isArmour);
             if (nativeRows[field] != missing)
             {
                 hasNativeSection = true;
@@ -3221,7 +3357,7 @@ namespace
             position = lastNativeRow + 1;
 
         // 新しい欄は既存のスキル補正の後ろにまとめ、バニラの耐天候欄と同じ順に表示する。
-        const char* colour = lightBackground ? "#12340D" : "#a8b774";
+        const char* colour = ink.Good();
         const size_t displayOrder[] = { 2, 0, 1, 3 };
         bool addedRows = false;
         for (size_t i = 0; i < weatherProtectionFieldCount; ++i)
@@ -3232,7 +3368,7 @@ namespace
 
             if (!hasNativeSection)
             {
-                StringPair header(GetWeatherTooltipHeader(language), "");
+                StringPair header(ink.Heading() + GetWeatherTooltipHeader(language), "");
                 header.val1 = 0.0f;
                 lines.insert(lines.begin() + position, header);
                 ++position;
@@ -3243,6 +3379,7 @@ namespace
             StringPair row(std::string(colour) + "-" + names[field],
                            colour + FormatWeatherTooltipValue(fractions[field]));
             row.val1 = 0.0f;
+            if (!isArmour) MarkEseTooltipRow(row);
             lines.insert(lines.begin() + position, row);
             ++position;
             ++changedRows;
@@ -3259,6 +3396,38 @@ namespace
         if (removeHeader)
             lines.erase(lines.begin() + firstNativeRow - 1);
         return changedRows + hiddenCount + (removeHeader ? 1 : 0);
+    }
+
+    namespace EseOptions
+    {
+        bool ShowLabel();
+
+        // Only ESE-generated labels reach this function, after lookup and duplicate checks.
+        void HideSuffix(std::string& label)
+        {
+            const size_t pos = label.rfind(" (ESE)");
+            if (pos == std::string::npos) return;
+            const size_t tail = pos + 6;
+            if (tail == label.size() || label.compare(tail, std::string::npos, ":") == 0 ||
+                label.compare(tail, std::string::npos, " :") == 0 ||
+                label.compare(tail, std::string::npos, "\xEF\xBC\x9A") == 0)
+                label.erase(pos, 6);
+        }
+
+        void FormatItemLabels(TooltipLines& lines, size_t first, size_t count, const char* prefix)
+        {
+            const bool show = ShowLabel();
+            for (size_t i = 0; i < count; ++i)
+            {
+                std::string& label = lines[first + i].s1;
+                if (!show)
+                {
+                    HideSuffix(label);
+                    MarkEseTooltipRow(lines[first + i]);
+                }
+                if (*prefix) label.insert(0, prefix);
+            }
+        }
     }
 
     void AppendEquipmentTooltip(
@@ -3466,10 +3635,11 @@ namespace
                     : "[ESE] Equipment tooltip palette: Dark UI.");
             }
 
+            const EsePalette::Colors ink(lightBackground);
             if (addHeader && hasSkillRows)
             {
                 StringPair header(
-                    GetSkillsHeader(language),
+                    ink.Heading() + GetSkillsHeader(language),
                     ""
                 );
 
@@ -3488,7 +3658,7 @@ namespace
             {
                 const EquipmentTooltipModifier& modifier = modifiers[equipmentTooltipOrder[i]];
                 if (!labels[i].empty() &&
-                    InsertTooltipMultiplier(lines, position, lightBackground, labels[i],
+                    InsertTooltipMultiplier(lines, position, ink, labels[i],
                         modifier.multiplier, modifier.addition))
                 {
                     ++insertedCount;
@@ -3498,19 +3668,19 @@ namespace
             if (!indoorLabel.empty())
             {
                 StringPair row("-" + indoorLabel,
-                    FormatEquipmentModifier(indoorSpeed, 0.0f, lightBackground));
+                    FormatEquipmentModifier(indoorSpeed, 0.0f, ink));
                 row.val1 = 0.0f;
                 lines.insert(lines.begin() + position, row);
                 ++insertedCount;
             }
 
             if (!hungerLabel.empty() &&
-                InsertTooltipMultiplier(lines, position, lightBackground, hungerLabel, hungerRate, 0.0f, true))
+                InsertTooltipMultiplier(lines, position, ink, hungerLabel, hungerRate, 0.0f, true))
                 ++insertedCount;
 
             if (!criticalLabel.empty())
             {
-                const char* colour = lightBackground ? "#12340D" : "#a8b774";
+                const char* colour = ink.Good();
                 StringPair row("-" + criticalLabel, colour + FormatWeatherTooltipValue(criticalChance));
                 row.val1 = 0.0f;
                 lines.insert(lines.begin() + position, row);
@@ -3518,7 +3688,7 @@ namespace
             }
             if (!darknessLabel.empty())
             {
-                const char* colour = lightBackground ? "#12340D" : "#a8b774";
+                const char* colour = ink.Good();
                 StringPair row("-" + darknessLabel, colour + FormatWeatherTooltipValue(reduction));
                 row.val1 = 0.0f;
                 lines.insert(lines.begin() + position, row);
@@ -3526,15 +3696,21 @@ namespace
             }
 
             if (!healLabel.empty() &&
-                InsertTooltipMultiplier(lines, position, lightBackground, healLabel, healRate, 0.0f))
+                InsertTooltipMultiplier(lines, position, ink, healLabel, healRate, 0.0f))
                 ++insertedCount;
+
+            // The new skill rows are contiguous until the weather section is merged.
+            const size_t headerCount = addHeader && hasSkillRows ? 1 : 0;
+            if (insertedCount > headerCount)
+                EseOptions::FormatItemLabels(lines, startPosition + headerCount, insertedCount - headerCount,
+                    ink.Label(strcmp(source, "Backpack") == 0));
 
             if (hasWeatherRows)
             {
                 // 天候欄は既存行も変更するため、整形が完了してから一括で反映する。
                 TooltipLines updated(lines);
                 insertedCount += InsertWeatherTooltipSection(updated, position, language,
-                    data->type == ARMOUR, lightBackground, weatherConfigured, weatherFractions);
+                    data->type == ARMOUR, ink, weatherConfigured, weatherFractions);
                 lines.swap(updated);
                 weatherCommitted = true;
             }
@@ -3653,13 +3829,11 @@ namespace
         const std::string label = translated && translated[0] ? translated : names[language];
         if (HasTooltipRow(lines, label))
             return;
-        const bool lightBackground = !IsDarkUiActive();
-        const char* colour = value > 0.0f ?
-            (lightBackground ? "#12340D" : "#a8b774") :
-            (lightBackground ? "#580D18" : "#d95353");
+        const EsePalette::Colors ink(!IsDarkUiActive());
+        const char* colour = value > 0.0f ? ink.Good() : ink.Bad();
         char text[64];
         sprintf_s(text, sizeof(text), "%s%.1f%%", colour, static_cast<double>(value) * 100.0);
-        StringPair row("-" + label, std::string(text));
+        StringPair row(std::string(ink.Label(false)) + "-" + label, std::string(text));
         row.val1 = 0.0f;
         lines.push_back(row);
     }
@@ -4273,27 +4447,53 @@ namespace
             if (storage || !IsValidStatTooltip(source) || (!showModifier && !showIndoorSpeed))
                 return false;
 
+            // A second setup on an already built temporary view must pass it
+            // through unchanged, including its original total and row order.
+            for (uint32_t i = 0; i < source.size(); ++i)
+            {
+                if (!IsMarkedEseRow(source[i])) continue;
+                const TooltipLanguage lang = GetTooltipLanguage();
+                std::string modifier = GetEquipmentModifierLabel(lang);
+                std::string indoor = std::string(IndoorCombatSpeedLabel(lang)) + ":";
+                EseOptions::HideSuffix(modifier);
+                EseOptions::HideSuffix(indoor);
+                if (source[i].s1 == modifier || source[i].s1 == indoor) return false;
+            }
+
             allocated = source.size() + (showModifier ? 1 : 0) + (showIndoorSpeed ? 1 : 0);
             storage = static_cast<StringPair*>(::operator new(sizeof(StringPair) * allocated));
 
             const TooltipLanguage language = GetTooltipLanguage();
-            const std::string modifierLabel = GetEquipmentModifierLabel(language);
+            const EsePalette::Colors ink(false);
+            std::string modifierLabel = GetEquipmentModifierLabel(language);
             const std::string modifierValue = showModifier
-                ? FormatEquipmentModifier(context.multiplier, context.addition, false, context.hungerRate)
+                ? FormatEquipmentModifier(context.multiplier, context.addition, ink, context.hungerRate)
                 : std::string();
-            const std::string indoorLabel = std::string(IndoorCombatSpeedLabel(language)) + ":";
+            std::string indoorLabel = std::string(IndoorCombatSpeedLabel(language)) + ":";
+            const bool hidden = !EseOptions::ShowLabel();
+            if (hidden)
+            {
+                EseOptions::HideSuffix(modifierLabel);
+                EseOptions::HideSuffix(indoorLabel);
+            }
             const std::string indoorValue = showIndoorSpeed
-                ? FormatEquipmentModifier(context.indoorCombatSpeed, 0.0f, false)
+                ? FormatEquipmentModifier(context.indoorCombatSpeed, 0.0f, ink)
                 : std::string();
             const uint32_t indoorPosition = (std::min)(static_cast<uint32_t>(2), source.size());
 
             for (uint32_t i = 0; i <= source.size(); ++i)
             {
                 if (showIndoorSpeed && i == indoorPosition)
+                {
                     Append(indoorLabel, indoorValue, 0.0f);
+                    if (hidden) MarkEseTooltipRow(storage[constructed - 1]);
+                }
 
                 if (showModifier && i == static_cast<uint32_t>(position))
+                {
                     Append(modifierLabel, modifierValue, 0.0f);
+                    if (hidden) MarkEseTooltipRow(storage[constructed - 1]);
+                }
 
                 if (i == source.size())
                     break;
@@ -10529,12 +10729,239 @@ namespace
             }
         }
     }
+
+    namespace EseOptions
+    {
+        struct Values
+        {
+            bool label;
+            bool colors;
+            Values() : label(true), colors(true) {}
+        };
+        Values current; // The checkboxes retain pointers to these members.
+        bool ShowLabel() { return current.label; }
+        bool UseCustomColors() { return current.colors; }
+        Values saved;
+        bool haveFile = false;
+        bool writable = false;
+        bool tabReady = false;
+        std::wstring path;
+        typedef void (*WindowFn)(OptionsWindow*);
+        WindowFn originalCreate = NULL;
+        WindowFn originalSave = NULL;
+
+        // Accept only our two boolean keys. Preserve unknown/newer files unchanged.
+        bool Take(const std::string& s, size_t& pos, const char* token)
+        {
+            while (pos < s.size() && strchr(" \t\r\n", s[pos]) && s[pos] != 0) ++pos;
+            const size_t n = strlen(token);
+            if (s.compare(pos, n, token) != 0) return false;
+            pos += n;
+            return true;
+        }
+
+        bool Parse(const std::string& s, Values& out)
+        {
+            size_t pos = s.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+            if (!Take(s, pos, "{")) return false;
+            Values result;
+            int seen = 0;
+            do
+            {
+                int key = 0;
+                if (Take(s, pos, "\"show_ese_label\"")) key = 1;
+                else if (Take(s, pos, "\"use_ese_text_colors\"")) key = 2;
+                if (!key || (seen & key) || !Take(s, pos, ":")) return false;
+                seen |= key;
+                const bool value = Take(s, pos, "true");
+                if (!value && !Take(s, pos, "false")) return false;
+                if (key == 1) result.label = value;
+                else result.colors = value;
+            } while (Take(s, pos, ","));
+            if (!Take(s, pos, "}") || !Take(s, pos, "") || pos != s.size()) return false;
+            out = result;
+            return true;
+        }
+
+        std::string Encode(const Values& v)
+        {
+            return std::string("{\r\n    \"show_ese_label\": ") + (v.label ? "true" : "false") +
+                ",\r\n    \"use_ese_text_colors\": " + (v.colors ? "true" : "false") + "\r\n}\r\n";
+        }
+
+        void Report(const char* action)
+        {
+            char message[160];
+            sprintf_s(message, sizeof(message), "[ESE] SETTINGS %s show_ese_label=%d use_ese_text_colors=%d",
+                action, current.label ? 1 : 0, current.colors ? 1 : 0);
+            WriteLog(message);
+        }
+
+        bool Load()
+        {
+            wchar_t root[MAX_PATH];
+            const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", root, MAX_PATH);
+            if (!n || n >= MAX_PATH) return false;
+            const std::wstring dir = std::wstring(root) + L"\\EquipmentStatExtension";
+            path = dir + L"\\ese_settings.json";
+            if (path.size() + 20 >= MAX_PATH) return false;
+            if (!CreateDirectoryW(dir.c_str(), NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+                return false;
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (file == INVALID_HANDLE_VALUE)
+            {
+                if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+                Report("DEFAULT");
+                return true;
+            }
+            char bytes[4097];
+            DWORD count = 0;
+            const BOOL ok = ReadFile(file, bytes, sizeof(bytes), &count, NULL);
+            CloseHandle(file);
+            if (!ok || count >= sizeof(bytes) || !Parse(std::string(bytes, count), current))
+                return false;
+            saved = current;
+            haveFile = true;
+            Report("LOAD");
+            return true;
+        }
+
+        bool Save()
+        {
+            if (haveFile && saved.label == current.label && saved.colors == current.colors)
+                return true;
+            wchar_t suffix[24];
+            swprintf_s(suffix, 24, L".%lu.tmp", GetCurrentProcessId());
+            const std::wstring temp = path + suffix;
+            const std::string data = Encode(current);
+            HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL, NULL);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            DWORD count = 0;
+            const BOOL ok = WriteFile(file, data.c_str(), static_cast<DWORD>(data.size()), &count, NULL)
+                && count == data.size() && FlushFileBuffers(file);
+            if (!CloseHandle(file) || !ok || !MoveFileExW(temp.c_str(), path.c_str(),
+                MOVEFILE_WRITE_THROUGH | (haveFile ? MOVEFILE_REPLACE_EXISTING : 0)))
+            {
+                DeleteFileW(temp.c_str());
+                return false;
+            }
+            saved = current;
+            haveFile = true;
+            Report("SAVE");
+            return true;
+        }
+
+        struct Text
+        {
+            const char* label;
+            const char* colors;
+            const char* labelHint;
+            const char* colorHint;
+        };
+        const Text translations[] =
+        {
+            { "Show (ESE) Label", "Use ESE Text Colors", "Show (ESE) on equipment modifiers in item and stat tooltips.", "Use ESE text colors. Uncheck to use the current game UI colors." },
+            { "(ESE)\xE3\x82\x92\xE8\xA1\xA8\xE7\xA4\xBA\xE3\x81\x99\xE3\x82\x8B", "ESE\xE7\x8B\xAC\xE8\x87\xAA\xE3\x81\xAE\xE6\x96\x87\xE5\xAD\x97\xE8\x89\xB2\xE3\x82\x92\xE4\xBD\xBF\xE7\x94\xA8\xE3\x81\x99\xE3\x82\x8B", "\xE8\xA3\x85\xE5\x82\x99\xE3\x81\xA8\xE8\x83\xBD\xE5\x8A\x9B\xE5\x80\xA4\xE3\x81\xAE\xE3\x83\x84\xE3\x83\xBC\xE3\x83\xAB\xE3\x83\x81\xE3\x83\x83\xE3\x83\x97\xE3\x81\xA7\xE3\x80\x81\xE8\xA3\x85\xE5\x82\x99\xE8\xA3\x9C\xE6\xAD\xA3\xE3\x81\xAE\xE9\xA0\x85\xE7\x9B\xAE\xE5\x90\x8D\xE3\x81\xAB (ESE) \xE3\x82\x92\xE8\xA1\xA8\xE7\xA4\xBA\xE3\x81\x97\xE3\x81\xBE\xE3\x81\x99\xE3\x80\x82", "ESE\xE7\x8B\xAC\xE8\x87\xAA\xE3\x81\xAE\xE6\x96\x87\xE5\xAD\x97\xE8\x89\xB2\xE3\x82\x92\xE4\xBD\xBF\xE7\x94\xA8\xE3\x81\x97\xE3\x81\xBE\xE3\x81\x99\xE3\x80\x82\xE3\x83\x81\xE3\x82\xA7\xE3\x83\x83\xE3\x82\xAF\xE3\x82\x92\xE5\xA4\x96\xE3\x81\x99\xE3\x81\xA8\xE7\x8F\xBE\xE5\x9C\xA8\xE3\x81\xAE\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0UI\xE3\x81\xAE\xE9\x85\x8D\xE8\x89\xB2\xE3\x81\xAB\xE5\x90\x88\xE3\x82\x8F\xE3\x81\x9B\xE3\x81\xBE\xE3\x81\x99\xE3\x80\x82" },
+            { "\xE6\x98\xBE\xE7\xA4\xBA (ESE) \xE6\xA0\x87\xE8\xAE\xB0", "\xE4\xBD\xBF\xE7\x94\xA8 ESE \xE4\xB8\x93\xE7\x94\xA8\xE6\x96\x87\xE5\xAD\x97\xE9\xA2\x9C\xE8\x89\xB2", "\xE5\x9C\xA8\xE7\x89\xA9\xE5\x93\x81\xE5\x92\x8C\xE5\xB1\x9E\xE6\x80\xA7\xE6\x8F\x90\xE7\xA4\xBA\xE7\x9A\x84\xE8\xA3\x85\xE5\xA4\x87\xE4\xBF\xAE\xE6\xAD\xA3\xE9\xA1\xB9\xE5\x90\x8E\xE6\x98\xBE\xE7\xA4\xBA (ESE)\xE3\x80\x82", "\xE4\xBD\xBF\xE7\x94\xA8 ESE \xE4\xB8\x93\xE7\x94\xA8\xE6\x96\x87\xE5\xAD\x97\xE9\xA2\x9C\xE8\x89\xB2\xE3\x80\x82\xE5\x8F\x96\xE6\xB6\x88\xE5\x8B\xBE\xE9\x80\x89\xE5\x90\x8E\xE4\xBD\xBF\xE7\x94\xA8\xE5\xBD\x93\xE5\x89\x8D\xE6\xB8\xB8\xE6\x88\x8F\xE7\x95\x8C\xE9\x9D\xA2\xE7\x9A\x84\xE9\x85\x8D\xE8\x89\xB2\xE3\x80\x82" },
+            { "(ESE) anzeigen", "ESE-Textfarben verwenden", "(ESE) bei Ausr\xC3\xBCstungsmodifikatoren in Gegenstands- und Werte-Tooltips anzeigen.", "ESE-Textfarben verwenden. Deaktivieren, um die Farben der Spieloberfl\xC3\xA4\x63he zu verwenden." },
+            { "Afficher la mention (ESE)", "Utiliser les couleurs de texte ESE", "Afficher (ESE) pour les modificateurs d\xE2\x80\x99\xC3\xA9quipement dans les infobulles des objets et des statistiques.", "Utiliser les couleurs de texte ESE. D\xC3\xA9\x63ochez pour utiliser les couleurs de l\xE2\x80\x99interface du jeu." },
+            { "\xD0\x9F\xD0\xBE\xD0\xBA\xD0\xB0\xD0\xB7\xD1\x8B\xD0\xB2\xD0\xB0\xD1\x82\xD1\x8C \xD0\xBC\xD0\xB5\xD1\x82\xD0\xBA\xD1\x83 (ESE)", "\xD0\x98\xD1\x81\xD0\xBF\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xB7\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x82\xD1\x8C \xD1\x86\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0 \xD1\x82\xD0\xB5\xD0\xBA\xD1\x81\xD1\x82\xD0\xB0 ESE", "\xD0\x9F\xD0\xBE\xD0\xBA\xD0\xB0\xD0\xB7\xD1\x8B\xD0\xB2\xD0\xB0\xD1\x82\xD1\x8C (ESE) \xD0\xB4\xD0\xBB\xD1\x8F \xD0\xBC\xD0\xBE\xD0\xB4\xD0\xB8\xD1\x84\xD0\xB8\xD0\xBA\xD0\xB0\xD1\x82\xD0\xBE\xD1\x80\xD0\xBE\xD0\xB2 \xD1\x8D\xD0\xBA\xD0\xB8\xD0\xBF\xD0\xB8\xD1\x80\xD0\xBE\xD0\xB2\xD0\xBA\xD0\xB8 \xD0\xB2 \xD0\xBF\xD0\xBE\xD0\xB4\xD1\x81\xD0\xBA\xD0\xB0\xD0\xB7\xD0\xBA\xD0\xB0\xD1\x85 \xD0\xBF\xD1\x80\xD0\xB5\xD0\xB4\xD0\xBC\xD0\xB5\xD1\x82\xD0\xBE\xD0\xB2 \xD0\xB8 \xD1\x85\xD0\xB0\xD1\x80\xD0\xB0\xD0\xBA\xD1\x82\xD0\xB5\xD1\x80\xD0\xB8\xD1\x81\xD1\x82\xD0\xB8\xD0\xBA.", "\xD0\x98\xD1\x81\xD0\xBF\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xB7\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x82\xD1\x8C \xD1\x86\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0 \xD1\x82\xD0\xB5\xD0\xBA\xD1\x81\xD1\x82\xD0\xB0 ESE. \xD0\xA1\xD0\xBD\xD0\xB8\xD0\xBC\xD0\xB8\xD1\x82\xD0\xB5 \xD1\x84\xD0\xBB\xD0\xB0\xD0\xB6\xD0\xBE\xD0\xBA, \xD1\x87\xD1\x82\xD0\xBE\xD0\xB1\xD1\x8B \xD0\xB8\xD1\x81\xD0\xBF\xD0\xBE\xD0\xBB\xD1\x8C\xD0\xB7\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x82\xD1\x8C \xD1\x86\xD0\xB2\xD0\xB5\xD1\x82\xD0\xB0 \xD0\xB8\xD0\xBD\xD1\x82\xD0\xB5\xD1\x80\xD1\x84\xD0\xB5\xD0\xB9\xD1\x81\xD0\xB0 \xD0\xB8\xD0\xB3\xD1\x80\xD1\x8B." },
+            { "Mostrar a indica\xC3\xA7\xC3\xA3o (ESE)", "Usar as cores de texto do ESE", "Mostrar (ESE) nos modificadores de equipamento nas dicas de itens e atributos.", "Usar as cores de texto do ESE. Desmarque para usar as cores da interface do jogo." },
+            { "Mostrar la etiqueta (ESE)", "Usar los colores de texto de ESE", "Mostrar (ESE) en los modificadores de equipo de las descripciones de objetos y atributos.", "Usar los colores de texto de ESE. Desmarca la opci\xC3\xB3n para usar los colores de la interfaz del juego." },
+            { "(ESE) \xED\x91\x9C\xEC\x8B\x9C", "ESE \xEC\xA0\x84\xEC\x9A\xA9 \xEA\xB8\x80\xEC\x9E\x90\xEC\x83\x89 \xEC\x82\xAC\xEC\x9A\xA9", "\xEC\x95\x84\xEC\x9D\xB4\xED\x85\x9C\xEA\xB3\xBC \xEB\x8A\xA5\xEB\xA0\xA5\xEC\xB9\x98 \xEC\x84\xA4\xEB\xAA\x85\xEC\x97\x90\xEC\x84\x9C \xEC\x9E\xA5\xEB\xB9\x84 \xEB\xB3\xB4\xEC\xA0\x95 \xED\x95\xAD\xEB\xAA\xA9\xEC\x97\x90 (ESE)\xEB\xA5\xBC \xED\x91\x9C\xEC\x8B\x9C\xED\x95\xA9\xEB\x8B\x88\xEB\x8B\xA4.", "ESE \xEC\xA0\x84\xEC\x9A\xA9 \xEA\xB8\x80\xEC\x9E\x90\xEC\x83\x89\xEC\x9D\x84 \xEC\x82\xAC\xEC\x9A\xA9\xED\x95\xA9\xEB\x8B\x88\xEB\x8B\xA4. \xED\x95\xB4\xEC\xA0\x9C\xED\x95\x98\xEB\xA9\xB4 \xED\x98\x84\xEC\x9E\xAC \xEA\xB2\x8C\xEC\x9E\x84 UI\xEC\x9D\x98 \xEC\x83\x89\xEC\x83\x81\xEC\x9D\x84 \xEC\x82\xAC\xEC\x9A\xA9\xED\x95\xA9\xEB\x8B\x88\xEB\x8B\xA4." }
+        };
+
+        bool AddTab(OptionsWindow* win)
+        {
+            if (!win || !win->tabs || !gui) return false;
+            MyGUI::TabControl* tabs = win->tabs;
+            const MyGUI::UString title("ESE");
+            if (tabs->findItemWith(title)) return tabReady;
+            const size_t count = tabs->getItemCount();
+            int category = 48;
+            for (size_t i = 0; i < count; ++i)
+            {
+                DatapanelGUI** item = tabs->getItemDataAt<DatapanelGUI*>(i, false);
+                if (item && *item && (*item)->currentCategory >= category)
+                {
+                    if ((*item)->currentCategory == INT_MAX) return false;
+                    category = (*item)->currentCategory + 1;
+                }
+            }
+            const Text& text = translations[GetTooltipLanguage()];
+            MyGUI::TabItem* tab = tabs->insertItemAt(count < 5 ? count : 5, title);
+            if (!tab) return false;
+            try
+            {
+                tab->setVisible(false);
+                DatapanelGUI* panel = gui->createDatapanel("ese_options", tab, true);
+                if (panel)
+                {
+                    panel->changeCategory(category);
+                    panel->setLineSpacing(25.0f);
+                    DataPanelLine* a = panel->setLineCheckbox(text.label, &current.label, category);
+                    DataPanelLine* b = panel->setLineCheckbox(text.colors, &current.colors, category);
+                    if (a && b)
+                    {
+                        if (win->tooltip)
+                        {
+                            a->setToolTip(text.labelHint, win->tooltip);
+                            b->setToolTip(text.colorHint, win->tooltip);
+                        }
+                        tabs->setItemData(tab, panel);
+                        return true;
+                    }
+                }
+            }
+            catch (...) { WriteLog("[ESE] SETTINGS panel initialization failed."); }
+            tabs->removeItem(tab);
+            return false;
+        }
+
+        void Create(OptionsWindow* win)
+        {
+            originalCreate(win);
+            try { tabReady = AddTab(win); }
+            catch (...) { tabReady = false; }
+            WriteLog(tabReady ? "[ESE] SETTINGS TAB ready." : "[ESE] SETTINGS TAB unavailable.");
+        }
+
+        void SaveOptions(OptionsWindow* win)
+        {
+            originalSave(win);
+            if (!tabReady || !writable) return;
+            try { if (Save()) return; } catch (...) {}
+            WriteLog("[ESE] SETTINGS SAVE failed. Check LOCALAPPDATA and file permissions.");
+        }
+
+        void Install()
+        {
+            try
+            {
+                writable = Load();
+                if (!writable)
+                {
+                    WriteLog("[ESE] SETTINGS LOAD failed. File preserved. Settings tab disabled.");
+                    return;
+                }
+                if (InstallHook("ESE OptionsWindow saveOptions", KenshiLib::GetRealAddress(&OptionsWindow::saveOptions),
+                    reinterpret_cast<void*>(&SaveOptions), &originalSave))
+                    InstallHook("ESE OptionsWindow create", KenshiLib::GetRealAddress(&OptionsWindow::create),
+                        reinterpret_cast<void*>(&Create), &originalCreate);
+            }
+            catch (...) { WriteLog("[ESE] SETTINGS installation failed."); }
+        }
+    }
 }
 
 __declspec(dllexport) void startPlugin()
 {
     InstallFencingDiagnostics();
-    WriteLog("[ESE] EquipmentStatExtension v0.0.147-CrossbowArmourPenetrationRelease");
+    WriteLog("[ESE] EquipmentStatExtension v0.0.151-TooltipDedup");
+    EsePalette::Init();
+    EseOptions::Install();
     char crossbowTraceSetting[2] = { 0, 0 };
     crossbowTraceEnabled = GetEnvironmentVariableA("ESE_CROSSBOW_TRACE",
         crossbowTraceSetting, sizeof(crossbowTraceSetting)) == 1 && crossbowTraceSetting[0] == '1';

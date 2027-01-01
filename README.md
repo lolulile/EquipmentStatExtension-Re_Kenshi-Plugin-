@@ -9,6 +9,17 @@ Kenshiの装備に、通常のForgotten Construction Set（FCS）では設定で
 - 各ステータスには倍率（`mult`）と固定値（`bonus`）を設定できます。複数の装備が同じステータスを補正する場合は、倍率を掛け合わせ、固定値を合計します。倍率を適用してから固定値を加えます。
 例として、筋力が20のキャラクターが `ese strength mult = 1.2`、`ese strength bonus = -2` の装備を使うと、筋力は **20 × 1.2 − 2 = 22** になります。
 
+### 表示設定（v0.0.151）
+
+ゲーム内の「オプション」→「ESE」で、次の2項目を個別に切り替えられます。初期設定は両方ともオンです。
+
+- **(ESE)を表示する** — オフにすると、装備や能力値の説明から補正名の末尾に付く `(ESE)` を非表示にします。
+- **ESE独自の文字色を使用する** — オフにすると、現在のゲームUIの配色を使います。色を取得できない場合はESEの従来色を使います。
+
+設定は `%LOCALAPPDATA%\EquipmentStatExtension\ese_settings.json` に保存されます。変更後はマウスを一度外して説明を再表示してください。補正値や計算方法は変わりません。
+
+v0.0.151では、同じ説明欄を再処理したときに補正行が重複する問題を修正しました。同名のバニラ補正とESE補正はそれぞれ表示されます。
+
 ### 導入とFCSでの設定
 
 1. KenshiにRE_Kenshiを導入し、Steam WorkshopでEquipmentStatExtensionをサブスクライブして有効にします。自作装備を設定する場合は、その装備を含むMODもFCSで開きます。
@@ -46,6 +57,17 @@ It is a RE_Kenshi plugin that adds equipment modifiers for attributes and skills
 
 For example, a character with 20 Strength who equips an item with `ese strength mult = 1.2` and `ese strength bonus = -2` ends up with **20 × 1.2 − 2 = 22** Strength.
 
+### Display settings (v0.0.151)
+
+Open **Options → ESE** in the game. Both options are enabled by default and can be changed independently.
+
+- **Show (ESE) Label** — Turn this off to hide the `(ESE)` suffix in item and stat tooltips.
+- **Use ESE Text Colors** — Turn this off to use the current game UI colors. ESE falls back to its own colors if the game colors are unavailable.
+
+Settings are saved in `%LOCALAPPDATA%\EquipmentStatExtension\ese_settings.json`. Move the pointer away and hover again to refresh the tooltip. These settings do not affect modifier values or calculations.
+
+Version 0.0.151 prevents duplicate modifier rows when the same tooltip is processed more than once. Vanilla and ESE modifiers with the same name still appear separately.
+
 ### Installation and FCS setup
 
 1. Install RE_Kenshi, then subscribe to and enable EquipmentStatExtension from the Steam Workshop. To edit your own equipment, open the mod that contains it in FCS.
@@ -70,3 +92,7 @@ msbuild EquipmentStatExtension.vcxproj /t:Build /p:Configuration=Release /p:Plat
 
 The project finds `OgreConfig.h`, defines `BOOST_ALL_NO_LIB`, and links the KenshiLib, Ogre, and MyGUI libraries. You can also pass the paths via `/p:KenshiLibRoot` and `/p:BoostRoot`. RE_Kenshi is required to load the resulting `EquipmentStatExtension.dll` in-game.
 When reporting a bug, please include the ESE and RE_Kenshi versions, the modifier values you set on the item, and steps to reproduce it.
+
+### Credits
+
+The ESE options tab and game color lookup reference [KenshiExtensionPlugin](https://github.com/Lucius64/KenshiExtensionPlugin/tree/08bb145c9b360bbfd2117c57b9104c5d2c18624e) by Lucius (GPLv3), specifically `kep-core/src/config_manager.cpp`, `KenshiExtensionPlugin/src/Settings.cpp` and `kep-core/src/kep.cpp`. ESE handles its own settings and does not require KEP.
