@@ -10797,23 +10797,16 @@ namespace
             WriteLog(message);
         }
 
-        bool Load()
+        bool ReadSettings(const std::wstring& source, bool& missing)
         {
-            wchar_t root[MAX_PATH];
-            const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", root, MAX_PATH);
-            if (!n || n >= MAX_PATH) return false;
-            const std::wstring dir = std::wstring(root) + L"\\EquipmentStatExtension";
-            path = dir + L"\\ese_settings.json";
-            if (path.size() + 20 >= MAX_PATH) return false;
-            if (!CreateDirectoryW(dir.c_str(), NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
-                return false;
-            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+            missing = false;
+            HANDLE file = CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
             if (file == INVALID_HANDLE_VALUE)
             {
-                if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
-                Report("DEFAULT");
-                return true;
+                const DWORD error = GetLastError();
+                missing = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+                return missing;
             }
             char bytes[4097];
             DWORD count = 0;
@@ -10821,9 +10814,6 @@ namespace
             CloseHandle(file);
             if (!ok || count >= sizeof(bytes) || !Parse(std::string(bytes, count), current))
                 return false;
-            saved = current;
-            haveFile = true;
-            Report("LOAD");
             return true;
         }
 
@@ -10850,6 +10840,52 @@ namespace
             saved = current;
             haveFile = true;
             Report("SAVE");
+            return true;
+        }
+
+        bool Load()
+        {
+            // Resolve this DLL for both local mods and Workshop installations.
+            HMODULE module = NULL;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(&current), &module)) return false;
+            wchar_t location[MAX_PATH];
+            const DWORD n = GetModuleFileNameW(module, location, MAX_PATH);
+            if (!n || n >= MAX_PATH) return false;
+            const std::wstring dll(location, n);
+            const size_t slash = dll.find_last_of(L"\\/");
+            if (slash == std::wstring::npos) return false;
+            path = dll.substr(0, slash + 1) + L"ese_settings.json";
+            if (path.size() + 20 >= MAX_PATH) return false;
+            haveFile = false;
+            bool missing = false;
+            if (!ReadSettings(path, missing)) return false;
+            if (!missing)
+            {
+                saved = current;
+                haveFile = true;
+                Report("LOAD");
+                return true;
+            }
+
+            // Import only when no mod-local file exists. Never modify the old file.
+            wchar_t root[MAX_PATH];
+            const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", root, MAX_PATH);
+            if (length >= MAX_PATH) return false;
+            if (length)
+            {
+                const std::wstring legacy = std::wstring(root) + L"\\EquipmentStatExtension\\ese_settings.json";
+                if (!ReadSettings(legacy, missing))
+                {
+                    WriteLog("[ESE] SETTINGS legacy file invalid or unreadable.");
+                    return false;
+                }
+            }
+            if (missing) current = Values();
+            Report(missing ? "DEFAULT" : "IMPORT");
+            if (!Save())
+                WriteLog("[ESE] SETTINGS SAVE failed. Check mod folder permissions. Using session settings.");
             return true;
         }
 
@@ -10895,7 +10931,6 @@ namespace
             if (!tab) return false;
             try
             {
-                tab->setVisible(false);
                 DatapanelGUI* panel = gui->createDatapanel("ese_options", tab, true);
                 if (panel)
                 {
@@ -10910,6 +10945,7 @@ namespace
                             a->setToolTip(text.labelHint, win->tooltip);
                             b->setToolTip(text.colorHint, win->tooltip);
                         }
+                        tab->setVisible(false);
                         tabs->setItemData(tab, panel);
                         return true;
                     }
@@ -10933,7 +10969,7 @@ namespace
             originalSave(win);
             if (!tabReady || !writable) return;
             try { if (Save()) return; } catch (...) {}
-            WriteLog("[ESE] SETTINGS SAVE failed. Check LOCALAPPDATA and file permissions.");
+            WriteLog("[ESE] SETTINGS SAVE failed. Check mod folder permissions. Using session settings.");
         }
 
         void Install()
@@ -10959,7 +10995,7 @@ namespace
 __declspec(dllexport) void startPlugin()
 {
     InstallFencingDiagnostics();
-    WriteLog("[ESE] EquipmentStatExtension v0.0.151-TooltipDedup");
+    WriteLog("[ESE] EquipmentStatExtension v0.0.152-TabVisibility");
     EsePalette::Init();
     EseOptions::Install();
     char crossbowTraceSetting[2] = { 0, 0 };

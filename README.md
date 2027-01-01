@@ -9,14 +9,18 @@ Kenshiの装備に、通常のForgotten Construction Set（FCS）では設定で
 - 各ステータスには倍率（`mult`）と固定値（`bonus`）を設定できます。複数の装備が同じステータスを補正する場合は、倍率を掛け合わせ、固定値を合計します。倍率を適用してから固定値を加えます。
 例として、筋力が20のキャラクターが `ese strength mult = 1.2`、`ese strength bonus = -2` の装備を使うと、筋力は **20 × 1.2 − 2 = 22** になります。
 
-### 表示設定（v0.0.151）
+### 表示設定（v0.0.152）
 
 ゲーム内の「オプション」→「ESE」で、次の2項目を個別に切り替えられます。初期設定は両方ともオンです。
 
 - **(ESE)を表示する** — オフにすると、装備や能力値の説明から補正名の末尾に付く `(ESE)` を非表示にします。
 - **ESE独自の文字色を使用する** — オフにすると、現在のゲームUIの配色を使います。色を取得できない場合はESEの従来色を使います。
 
-設定は `%LOCALAPPDATA%\EquipmentStatExtension\ese_settings.json` に保存されます。変更後はマウスを一度外して説明を再表示してください。補正値や計算方法は変わりません。
+設定は `EquipmentStatExtension.dll` と同じフォルダーの `ese_settings.json` に保存されます。起動時にこのファイルがなければ、旧保存先の `%LOCALAPPDATA%\EquipmentStatExtension\ese_settings.json` から設定を引き継ぎます。旧ファイルは変更しません。どちらもなければ初期値で作成します。
+
+変更後はマウスを一度外して説明を再表示してください。補正値や計算方法は変わりません。
+
+v0.0.152では、ESEタブを一度選ぶまで他のタブにESEの設定項目が重なることがある問題を修正しました。
 
 v0.0.151では、同じ説明欄を再処理したときに補正行が重複する問題を修正しました。同名のバニラ補正とESE補正はそれぞれ表示されます。
 
@@ -57,14 +61,18 @@ It is a RE_Kenshi plugin that adds equipment modifiers for attributes and skills
 
 For example, a character with 20 Strength who equips an item with `ese strength mult = 1.2` and `ese strength bonus = -2` ends up with **20 × 1.2 − 2 = 22** Strength.
 
-### Display settings (v0.0.151)
+### Display settings (v0.0.152)
 
 Open **Options → ESE** in the game. Both options are enabled by default and can be changed independently.
 
 - **Show (ESE) Label** — Turn this off to hide the `(ESE)` suffix in item and stat tooltips.
 - **Use ESE Text Colors** — Turn this off to use the current game UI colors. ESE falls back to its own colors if the game colors are unavailable.
 
-Settings are saved in `%LOCALAPPDATA%\EquipmentStatExtension\ese_settings.json`. Move the pointer away and hover again to refresh the tooltip. These settings do not affect modifier values or calculations.
+Settings are saved in `ese_settings.json` next to `EquipmentStatExtension.dll`. If this file is missing at startup, ESE imports your settings from `%LOCALAPPDATA%\EquipmentStatExtension\ese_settings.json` without modifying the old file. If neither file exists, ESE creates one with the default settings.
+
+Move the pointer away and hover again to refresh the tooltip. These settings do not affect modifier values or calculations.
+
+Version 0.0.152 fixes an issue where ESE settings could overlap other tabs until you selected the ESE tab for the first time.
 
 Version 0.0.151 prevents duplicate modifier rows when the same tooltip is processed more than once. Vanilla and ESE modifiers with the same name still appear separately.
 
