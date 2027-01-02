@@ -9,7 +9,7 @@ Kenshiの装備に、通常のForgotten Construction Set（FCS）では設定で
 - 各ステータスには倍率（`mult`）と固定値（`bonus`）を設定できます。複数の装備が同じステータスを補正する場合は、倍率を掛け合わせ、固定値を合計します。倍率を適用してから固定値を加えます。
 例として、筋力が20のキャラクターが `ese strength mult = 1.2`、`ese strength bonus = -2` の装備を使うと、筋力は **20 × 1.2 − 2 = 22** になります。
 
-### 表示設定（v0.0.152）
+### 表示設定（v0.0.153）
 
 ゲーム内の「オプション」→「ESE」で、次の2項目を個別に切り替えられます。初期設定は両方ともオンです。
 
@@ -19,6 +19,8 @@ Kenshiの装備に、通常のForgotten Construction Set（FCS）では設定で
 設定は `EquipmentStatExtension.dll` と同じフォルダーの `ese_settings.json` に保存されます。起動時にこのファイルがなければ、旧保存先の `%LOCALAPPDATA%\EquipmentStatExtension\ese_settings.json` から設定を引き継ぎます。旧ファイルは変更しません。どちらもなければ初期値で作成します。
 
 変更後はマウスを一度外して説明を再表示してください。補正値や計算方法は変わりません。
+
+v0.0.153では、共通のタブ追加処理を採用しました。対応プラグインのタブは、認識できたMODタブの手前に優先順位順で並びます。AFRと併用した場合はESEが先に表示されます。共通処理はDLLに組み込まれており、追加の前提MODは不要です。
 
 v0.0.152では、ESEタブを一度選ぶまで他のタブにESEの設定項目が重なることがある問題を修正しました。
 
@@ -34,7 +36,7 @@ v0.0.151では、同じ説明欄を再処理したときに補正行が重複す
 
 ### ソースと開発環境
 
-ソースの `EquipmentStatExtension.cpp` と `EquipmentStatExtension.vcxproj` を同じフォルダに置きます。
+`EquipmentStatExtension.cpp`、`EquipmentStatExtension.vcxproj`、`EseOptionsAdapter.inl` を同じフォルダに置き、その直下に `Common/LoluOptionsTab.h` を配置します。
 
 1. MSBuild、Windows 10 SDK、Visual C++ 2010 の x64 ツールセット（`v100`）を用意します。
 2. KenshiLib v0.5.0（コミット `11cd65d`）のヘッダーと対応するx64ライブラリ、Boost 1.60.0のヘッダーを用意します。`KENSHILIB` には `Include` と `Libraries` の親フォルダ、`BOOST_ROOT` には `boost` フォルダの親フォルダを指定します。
@@ -61,7 +63,7 @@ It is a RE_Kenshi plugin that adds equipment modifiers for attributes and skills
 
 For example, a character with 20 Strength who equips an item with `ese strength mult = 1.2` and `ese strength bonus = -2` ends up with **20 × 1.2 − 2 = 22** Strength.
 
-### Display settings (v0.0.152)
+### Display settings (v0.0.153)
 
 Open **Options → ESE** in the game. Both options are enabled by default and can be changed independently.
 
@@ -71,6 +73,8 @@ Open **Options → ESE** in the game. Both options are enabled by default and ca
 Settings are saved in `ese_settings.json` next to `EquipmentStatExtension.dll`. If this file is missing at startup, ESE imports your settings from `%LOCALAPPDATA%\EquipmentStatExtension\ese_settings.json` without modifying the old file. If neither file exists, ESE creates one with the default settings.
 
 Move the pointer away and hover again to refresh the tooltip. These settings do not affect modifier values or calculations.
+
+Version 0.0.153 uses a shared helper to place compatible tabs in priority order before the MODS tab when it is recognized. ESE appears before AFR when both use the helper. The helper is compiled into the DLL and requires no additional mod.
 
 Version 0.0.152 fixes an issue where ESE settings could overlap other tabs until you selected the ESE tab for the first time.
 
@@ -86,7 +90,7 @@ The Workshop version includes a test game start you can use to try the modifiers
 
 ### Source and development environment
 
-Place `EquipmentStatExtension.cpp` and `EquipmentStatExtension.vcxproj` in the same directory.
+Keep `EquipmentStatExtension.cpp`, `EquipmentStatExtension.vcxproj` and `EseOptionsAdapter.inl` together, with `Common/LoluOptionsTab.h` under that directory.
 
 1. Set up MSBuild, the Windows 10 SDK, and the Visual C++ 2010 x64 toolset (`v100`). 
 2. Obtain the KenshiLib v0.5.0 headers (commit `11cd65d`), its matching x64 libraries, and the Boost 1.60.0 headers. Set `KENSHILIB` to the parent of `Include` and `Libraries`, and `BOOST_ROOT` to the parent of the `boost` header directory.

@@ -58,6 +58,7 @@
 #include <kenshi/Kenshi.h>
 #include <new>
 #include <kenshi/LocaleInfo.h>
+#include "Common/LoluOptionsTab.h"
 
 namespace
 {
@@ -10744,11 +10745,7 @@ namespace
         Values saved;
         bool haveFile = false;
         bool writable = false;
-        bool tabReady = false;
         std::wstring path;
-        typedef void (*WindowFn)(OptionsWindow*);
-        WindowFn originalCreate = NULL;
-        WindowFn originalSave = NULL;
 
         // Accept only our two boolean keys. Preserve unknown/newer files unchanged.
         bool Take(const std::string& s, size_t& pos, const char* token)
@@ -10909,93 +10906,14 @@ namespace
             { "(ESE) \xED\x91\x9C\xEC\x8B\x9C", "ESE \xEC\xA0\x84\xEC\x9A\xA9 \xEA\xB8\x80\xEC\x9E\x90\xEC\x83\x89 \xEC\x82\xAC\xEC\x9A\xA9", "\xEC\x95\x84\xEC\x9D\xB4\xED\x85\x9C\xEA\xB3\xBC \xEB\x8A\xA5\xEB\xA0\xA5\xEC\xB9\x98 \xEC\x84\xA4\xEB\xAA\x85\xEC\x97\x90\xEC\x84\x9C \xEC\x9E\xA5\xEB\xB9\x84 \xEB\xB3\xB4\xEC\xA0\x95 \xED\x95\xAD\xEB\xAA\xA9\xEC\x97\x90 (ESE)\xEB\xA5\xBC \xED\x91\x9C\xEC\x8B\x9C\xED\x95\xA9\xEB\x8B\x88\xEB\x8B\xA4.", "ESE \xEC\xA0\x84\xEC\x9A\xA9 \xEA\xB8\x80\xEC\x9E\x90\xEC\x83\x89\xEC\x9D\x84 \xEC\x82\xAC\xEC\x9A\xA9\xED\x95\xA9\xEB\x8B\x88\xEB\x8B\xA4. \xED\x95\xB4\xEC\xA0\x9C\xED\x95\x98\xEB\xA9\xB4 \xED\x98\x84\xEC\x9E\xAC \xEA\xB2\x8C\xEC\x9E\x84 UI\xEC\x9D\x98 \xEC\x83\x89\xEC\x83\x81\xEC\x9D\x84 \xEC\x82\xAC\xEC\x9A\xA9\xED\x95\xA9\xEB\x8B\x88\xEB\x8B\xA4." }
         };
 
-        bool AddTab(OptionsWindow* win)
-        {
-            if (!win || !win->tabs || !gui) return false;
-            MyGUI::TabControl* tabs = win->tabs;
-            const MyGUI::UString title("ESE");
-            if (tabs->findItemWith(title)) return tabReady;
-            const size_t count = tabs->getItemCount();
-            int category = 48;
-            for (size_t i = 0; i < count; ++i)
-            {
-                DatapanelGUI** item = tabs->getItemDataAt<DatapanelGUI*>(i, false);
-                if (item && *item && (*item)->currentCategory >= category)
-                {
-                    if ((*item)->currentCategory == INT_MAX) return false;
-                    category = (*item)->currentCategory + 1;
-                }
-            }
-            const Text& text = translations[GetTooltipLanguage()];
-            MyGUI::TabItem* tab = tabs->insertItemAt(count < 5 ? count : 5, title);
-            if (!tab) return false;
-            try
-            {
-                DatapanelGUI* panel = gui->createDatapanel("ese_options", tab, true);
-                if (panel)
-                {
-                    panel->changeCategory(category);
-                    panel->setLineSpacing(25.0f);
-                    DataPanelLine* a = panel->setLineCheckbox(text.label, &current.label, category);
-                    DataPanelLine* b = panel->setLineCheckbox(text.colors, &current.colors, category);
-                    if (a && b)
-                    {
-                        if (win->tooltip)
-                        {
-                            a->setToolTip(text.labelHint, win->tooltip);
-                            b->setToolTip(text.colorHint, win->tooltip);
-                        }
-                        tab->setVisible(false);
-                        tabs->setItemData(tab, panel);
-                        return true;
-                    }
-                }
-            }
-            catch (...) { WriteLog("[ESE] SETTINGS panel initialization failed."); }
-            tabs->removeItem(tab);
-            return false;
-        }
-
-        void Create(OptionsWindow* win)
-        {
-            originalCreate(win);
-            try { tabReady = AddTab(win); }
-            catch (...) { tabReady = false; }
-            WriteLog(tabReady ? "[ESE] SETTINGS TAB ready." : "[ESE] SETTINGS TAB unavailable.");
-        }
-
-        void SaveOptions(OptionsWindow* win)
-        {
-            originalSave(win);
-            if (!tabReady || !writable) return;
-            try { if (Save()) return; } catch (...) {}
-            WriteLog("[ESE] SETTINGS SAVE failed. Check mod folder permissions. Using session settings.");
-        }
-
-        void Install()
-        {
-            try
-            {
-                writable = Load();
-                if (!writable)
-                {
-                    WriteLog("[ESE] SETTINGS LOAD failed. File preserved. Settings tab disabled.");
-                    return;
-                }
-                if (InstallHook("ESE OptionsWindow saveOptions", KenshiLib::GetRealAddress(&OptionsWindow::saveOptions),
-                    reinterpret_cast<void*>(&SaveOptions), &originalSave))
-                    InstallHook("ESE OptionsWindow create", KenshiLib::GetRealAddress(&OptionsWindow::create),
-                        reinterpret_cast<void*>(&Create), &originalCreate);
-            }
-            catch (...) { WriteLog("[ESE] SETTINGS installation failed."); }
-        }
+        #include "EseOptionsAdapter.inl"
     }
 }
 
 __declspec(dllexport) void startPlugin()
 {
     InstallFencingDiagnostics();
-    WriteLog("[ESE] EquipmentStatExtension v0.0.152-TabVisibility");
+    WriteLog("[ESE] EquipmentStatExtension v0.0.153-SharedOptions");
     EsePalette::Init();
     EseOptions::Install();
     char crossbowTraceSetting[2] = { 0, 0 };
